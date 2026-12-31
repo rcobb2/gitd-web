@@ -1,0 +1,116 @@
+// What the pages share: the frame around them, and the small pieces that several show.
+namespace web.page
+
+pub struct Page {
+    pub title: str,
+    /// Empty on the front page.
+    pub repo: str = "",
+    /// The branch, tag or commit the tabs stay on.
+    pub ref: str = "",
+    pub tab: str = "",
+    /// Refresh it while it is looked at.
+    pub live: bool = false,
+    pub body: web.html.Html,
+}
+
+/// Fetching a page as large as this every few seconds costs more than it is worth.
+const LIVE_BYTES: u64 = 1_000_000
+
+pub fn render(move p: Page) -> Vec<u8> {
+    let Page { title, repo, ref, tab, live, body } = move p
+    let h = web.html.Html.new()
+    h.raw("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>")
+    h.text(title)
+    h.raw("</title><link rel=\"icon\" href=\"/-/icon.svg\"><link rel=\"stylesheet\" href=\"/-/style.css\"><script src=\"/-/live.js\" defer></script></head>\n<body><header><a class=\"home\" href=\"/\">gitd</a>")
+    if !repo.is_empty() {
+        h.raw("<span class=\"sep\">/</span>")
+        h.link(web.url.repo(repo), repo)
+        if !ref.is_empty() {
+            h.raw("<span class=\"sep\">@</span>")
+            h.el("span", "dim", short_ref(ref))
+        }
+    }
+    h.raw("<span id=\"stale\" class=\"bad\" hidden>not answering, so this may be old</span></header>")
+    if !repo.is_empty() {
+        h.raw("<nav>")
+        tab_link(mut h, "Branches", web.url.repo(repo), tab == "branches")
+        let at = if ref.is_empty() { "HEAD" } else { ref }
+        tab_link(mut h, "Files", web.url.at(repo, "files", at, ""), tab == "files")
+        tab_link(mut h, "History", web.url.at(repo, "log", at, ""), tab == "log")
+        h.raw("</nav>")
+    }
+    h.raw(if live && body.len() < LIVE_BYTES { "<main data-live>" } else { "<main>" })
+    h.append(body)
+    h.raw("</main></body></html>\n")
+    h.finish()
+}
+
+fn tab_link(mut h: web.html.Html, name: str, href: str, on: bool) {
+    h.raw("<a href=\"$href\"${if on { " class=\"on\"" } else { "" }}>$name</a>")
+}
+
+pub fn short(id: str) -> str { if id.len() > 9 && id.is_char_boundary(9) { id[0..9].clone() } else { id.clone() } }
+
+/// An id is shortened, a name is not.
+pub fn short_ref(ref: str) -> str { if ref.len() >= 40 && web.git.valid_id(ref) { short(ref) } else { ref.clone() } }
+
+pub fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// `<h2>Title <count></h2>`
+pub fn heading(mut h: web.html.Html, title: str, count: u64) {
+    h.raw("<h2>")
+    h.text(title)
+    if count > 0 { h.raw(" <span class=\"n\">$count</span>") }
+    h.raw("</h2>")
+}
+
+/// The last word of each check about this commit. `results` has the newest first.
+pub fn checks(mut h: web.html.Html, results: Vec<web.git.Result>, commit: str) {
+    let seen: Set<str> = Set.new()
+    for r in results {
+        if r.commit != commit || !seen.insert(r.name.clone()) { continue }
+        let good = r.status == "pass"
+        h.raw("<span class=\"pill ${if good { "good" } else { "bad" }}\" title=\"${web.html.esc(r.note)}\">")
+        h.text(if good { "${r.name} passed" } else { "${r.name} failed" })
+        h.raw("</span>")
+    }
+}
+
+pub fn state(mut h: web.html.Html, name: str) {
+    let class = match name {
+        "running" | "done" | "closing" => "good",
+        "failed" | "interrupted" | "orphan" => "bad",
+        _ => "dim",
+    }
+    h.el("span", "pill $class", if name == "saved" { "idle" } else { name })
+}
+
+pub fn commit_rows(mut h: web.html.Html, repo: str, commits: Vec<web.git.Commit>, results: Vec<web.git.Result>) {
+    h.raw("<div class=\"panel\"><table class=\"list\">")
+    for c in commits {
+        h.raw("<tr><td class=\"subject\">")
+        h.link(web.url.commit(repo, c.id), if c.subject.is_empty() { "(no message)" } else { c.subject })
+        h.raw("</td><td class=\"nw\">")
+        checks(mut h, results, c.id)
+        h.raw("</td><td class=\"dim\">")
+        h.text(c.author)
+        h.raw("</td><td class=\"dim nw\">")
+        h.time(c.time)
+        h.raw("</td><td class=\"r\"><code>")
+        h.link(web.url.commit(repo, c.id), short(c.id))
+        h.raw("</code></td></tr>")
+    }
+    h.raw("</table></div>")
+}
+
+pub fn failure(e: web.Error) -> (u16, Page) {
+    let (code, title, what): (u16, str, str) = match e {
+        .Missing { what } => (404, "Not found", what.clone()),
+        .Slow { what } => (504, "That took too long", what.clone()),
+        .Broken { what } => (500, "That did not work", what.clone()),
+    }
+    let h = web.html.Html.new()
+    h.el("h1", "", title)
+    h.el("p", "", what)
+    (code, Page { title, body: h })
+}

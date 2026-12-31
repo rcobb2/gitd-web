@@ -1,0 +1,161 @@
+// The front page: every repository, who is working, and what waits for somebody.
+namespace web.home
+
+struct Row { name: str, main: Option<web.git.Branch>, branches: u64, conflicts: u64 }
+
+fn look(repo: web.git.Repo) -> Row needs { std.sys.Process } fails { web.Error } {
+    let main = repo.main()?
+    let row = Row { name: repo.name.clone(), main: .None, branches: 0, conflicts: 0 }
+    for b in repo.branches("")? {
+        if web.git.is_results(b.name) { continue }
+        row.branches += 1
+        if b.name.starts_with("conflict/") { row.conflicts += 1 }
+        if b.name == main { row.main = .Some(web.git.Branch { ..b.clone() }) }
+    }
+    row
+}
+
+pub fn page(g: web.gitd.Gitd) -> web.page.Page needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
+    let names = g.repos()?
+    names.sort()
+    let workers = g.workers()
+    let h = web.html.Html.new()
+    let sync = g.sync()
+    if sync is .Some(s) { trouble(mut h, s) }
+    web.page.heading(mut h, "Repositories", names.len())
+    h.raw("<div class=\"panel\"><table class=\"list\">")
+    if names.is_empty() { h.raw("<tr><td class=\"dim\">None yet. Make one with <code>gitd init NAME</code>.</td></tr>") }
+    for name in names {
+        // One damaged repository does not take the front page with it.
+        let row = look(g.open(name)) catch { _ => {
+            h.raw("<tr><td class=\"name\">")
+            h.link(web.url.repo(name), name)
+            h.raw("</td><td class=\"bad\" colspan=\"4\">cannot be read</td></tr>")
+            continue()
+        } }
+        let busy: u64 = 0
+        for w in workers { if w.repo == name && w.state != "saved" { busy += 1 } }
+        h.raw("<tr><td class=\"name\">")
+        h.link(web.url.repo(name), name)
+        h.raw("</td><td class=\"subject\">")
+        if row.main is .Some(m) { h.text(m.subject) } else { h.el("span", "dim", "empty") }
+        h.raw("</td><td class=\"nw\">")
+        if busy > 0 { h.el("span", "pill good", "$busy working") }
+        if row.conflicts > 0 { h.el("span", "pill warn", "${row.conflicts} to merge") }
+        h.raw("</td><td class=\"dim nw\">")
+        h.text(if row.branches == 1 { "1 branch" } else { "${row.branches} branches" })
+        h.raw("</td><td class=\"dim nw\">")
+        if row.main is .Some(m) { h.time(m.time) }
+        h.raw("</td></tr>")
+    }
+    h.raw("</table></div>")
+    worker_rows(mut h, workers, true)
+    swarm_rows(mut h, g.swarms())
+    if sync is .Some(s) { keepers(mut h, s) }
+    web.page.Page { title: "gitd", live: true, body: h }
+}
+
+fn trouble(mut h: web.html.Html, s: web.gitd.Sync) {
+    if !s.running { h.raw("<p class=\"note\"><b>gitd is not running.</b> Pushes and syncing wait until <code>gitd serve</code> is started again.</p>") }
+    stuck(mut h, s.held, "is kept back from the other keepers")
+    stuck(mut h, s.blocked, "cannot be synced")
+}
+
+fn stuck(mut h: web.html.Html, list: Vec<web.gitd.Stuck>, what: str) {
+    for x in list {
+        h.raw("<p class=\"note\"><b>")
+        h.text("${x.repo}: ${x.r#ref}")
+        h.raw("</b> ")
+        h.text(if x.reason.is_empty() { "$what." } else { "$what: ${x.reason}" })
+        h.raw("</p>")
+    }
+}
+
+pub fn worker_rows(mut h: web.html.Html, workers: Vec<web.gitd.Worker>, with_repo: bool) {
+    if workers.is_empty() { return }
+    web.page.heading(mut h, "Agents", workers.len())
+    h.raw("<div class=\"panel\"><table class=\"list\">")
+    for w in workers {
+        h.raw("<tr><td>")
+        web.page.state(mut h, w.state)
+        h.raw("</td><td class=\"name\">")
+        h.link(web.url.branch(w.repo, w.branch), if w.task.is_empty() { w.id } else { w.task })
+        if !w.note.is_empty() { h.el("div", "dim", w.note) }
+        h.raw("</td>")
+        if with_repo {
+            h.raw("<td class=\"dim\">")
+            h.text(w.repo)
+            h.raw("</td>")
+        }
+        h.raw("<td class=\"dim\">")
+        h.text(w.id)
+        h.raw("</td><td class=\"dim nw\">")
+        h.time(w.created)
+        h.raw("</td></tr>")
+    }
+    h.raw("</table></div>")
+}
+
+const SHOWN_TASKS: u64 = 200
+
+pub fn swarm_rows(mut h: web.html.Html, swarms: Vec<web.gitd.Swarm>) {
+    for s in swarms {
+        let listed = [web.gitd.Task { ..t.clone() } for t in s.tasks if t.listed || t.state == "running"]
+        web.page.heading(mut h, "Swarm ${s.name}", 0)
+        h.raw("<div class=\"panel\"><div class=\"md\"><p>")
+        h.el("span", if s.running { "pill good" } else { "pill dim" }, if s.running { "running" } else { "stopped" })
+        let total = std.num.max<u64>(listed.len(), 1)
+        let at: u64 = 0
+        let bar = ""
+        for state in ["done", "running", "closing", "failed", "interrupted", "queued"] {
+            let n: u64 = 0
+            for t in listed { if t.state == state { n += 1 } }
+            if n == 0 { continue }
+            h.text(" $n $state")
+            let class = match state { "done" => "done", "running" | "closing" => "running", "failed" | "interrupted" => "failed", _ => "" }
+            if !class.is_empty() { bar.push("<rect class=\"$class\" x=\"${at * 1000 / total}\" width=\"${n * 1000 / total}\" height=\"8\"/>") }
+            at += n
+        }
+        h.raw("</p><svg class=\"bar\" viewBox=\"0 0 1000 8\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"progress\">$bar</svg>")
+        if !s.note.is_empty() { h.el("p", "warn", s.note) }
+        h.raw("</div><table class=\"list\">")
+        let shown: u64 = 0
+        for want in ["running", "closing", "failed", "interrupted", "queued", "done"] {
+            for t in listed {
+                if t.state != want { continue }
+                shown += 1
+                if shown > SHOWN_TASKS { break }
+                h.raw("<tr><td>")
+                web.page.state(mut h, t.state)
+                h.raw("</td><td class=\"r dim\">${t.task}</td><td class=\"name\">")
+                if t.branch.is_empty() { h.text(t.title) } else { h.link(web.url.branch(s.repo, t.branch), t.title) }
+                if !t.error.is_empty() && t.state != "done" { h.el("div", "bad", t.error) }
+                h.raw("</td><td class=\"dim nw\">${if t.attempt > 1 { "attempt ${t.attempt}" } else { "" }}</td></tr>")
+            }
+        }
+        if shown > SHOWN_TASKS { h.raw("<tr><td colspan=\"4\" class=\"dim\">and more: <code>gitd swarm status --all</code></td></tr>") }
+        h.raw("</table></div>")
+    }
+}
+
+fn keepers(mut h: web.html.Html, s: web.gitd.Sync) needs { std.sys.Clock } {
+    if s.peers.is_empty() { return }
+    web.page.heading(mut h, "Other keepers", s.peers.len())
+    h.raw("<div class=\"panel\"><table class=\"list\">")
+    for p in s.peers {
+        h.raw("<tr><td class=\"name\">")
+        h.text(p.name)
+        h.raw("</td><td>")
+        let silent = web.now() - p.last_ok
+        if p.failures == 0 && p.last_ok > 0 && silent < 180 { h.el("span", "pill good", "in touch") }
+        else if p.last_ok == 0 { h.el("span", "pill bad", "never heard from") }
+        else {
+            h.raw("<span class=\"pill bad\">out of touch</span> last heard from ")
+            h.time(p.last_ok)
+        }
+        h.raw("</td><td class=\"dim\">")
+        h.text(p.error)
+        h.raw("</td></tr>")
+    }
+    h.raw("</table></div>")
+}

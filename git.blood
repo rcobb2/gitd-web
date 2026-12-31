@@ -1,0 +1,248 @@
+// Reads the bare repositories under <root>/repos with the installed git. Nothing here writes.
+namespace web.git
+
+const LIMIT_NS: u64 = 20_000_000_000
+/// Lists longer than this are cut off, which the page then says.
+const LIST_BYTES: u64 = 16_000_000
+
+// They would point git at another repository, or add settings to it.
+const SCRUBBED: [str; 12] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+    "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXTERNAL_DIFF",
+]
+
+pub struct Repo { pub name: str, pub dir: str, pub env: Vec<str> }
+
+pub struct Got { pub code: u64, pub bytes: Vec<u8>, pub cut: bool }
+
+pub fn Got.text(g: Got) -> str { std.text.from_utf8_lossy(g.bytes.view_of()) }
+pub fn Got.ok(g: Got) -> bool { g.code == 0 || g.cut }
+
+/// Our environment for git and gitd, read once: pages are made on threads that cannot read it.
+pub fn environment() -> Vec<str> needs { std.sys.Env } {
+    let ours: Vec<str> = ["GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
+    let out: Vec<str> = []
+    for raw in move std.os.environ_bytes() {
+        let entry = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move raw))
+        let key = entry.split("=")[0].clone()
+        if key.is_empty() || SCRUBBED.any({ name => name == key }) || ours.any({ o => o.starts_with("$key=") }) { continue }
+        out.push(entry)
+    }
+    for o in ours { out.push(o.clone()) }
+    out
+}
+
+/// Runs a program and takes at most `limit` bytes of what it prints.
+pub fn run(program: str, args: Vec<str>, env: Vec<str>, limit: u64) -> Got needs { std.sys.Process } fails { web.Error } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = LIMIT_NS
+    let done = std.sys.run_bytes(cmd, limit) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail web.Error.Slow { what: "$program took longer than 20 seconds" },
+        std.sys.IoError { kind, .. } => fail web.Error.Broken { what: "cannot run $program: $kind" },
+    }
+    let code: u64 = match done.status {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 255,
+    }
+    Got { code, bytes: move done.stdout, cut: done.truncated }
+}
+
+pub fn Repo.git(r: Repo, words: Vec<str>, limit: u64) -> Got needs { std.sys.Process } fails { web.Error } {
+    let args: Vec<str> = [
+        "--git-dir=${r.dir}", "--no-pager", "--literal-pathspecs", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false", "-c", "color.ui=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+    ]
+    for w in words { args.push(w.clone()) }
+    run("git", args, r.env, limit)?
+}
+
+/// Whether git allows this as a branch or tag. Also keeps `~`, `^`, `:` and `..`, which git would
+/// read as more than a name, out of its arguments.
+pub fn valid_ref(name: str) -> bool {
+    if name.is_empty() || name.len() > 1000 || name.contains("..") || name.contains("@{") || name.starts_with("/") || name.ends_with("/") || name.contains("//") {
+        return false
+    }
+    let b: [u8] = name
+    for c in b { if c <= 32 || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == 92 { return false } }
+    true
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.len() < 4 || id.len() > 64 { return false }
+    let b: [u8] = id
+    for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+test "names that would mean more to git" {
+    for good in ["main", "card/t_1", "agent/m/id/topic", "é", "-x", "a@b"] { assert valid_ref(good) }
+    for bad in ["", "main~1", "main^", "a:b", "a..b", "a b", "/a", "a/", "a//b", "main@{1}", "a\\b", "a\nb"] { assert !valid_ref(bad) }
+    assert valid_id("00ff") && !valid_id("00f") && !valid_id("00FF") && !valid_id("--all")
+}
+
+/// The full id of a commit, or of a branch, a tag, or an id, looked up in this order.
+pub fn Repo.commit(r: Repo, name: str) -> str needs { std.sys.Process } fails { web.Error } {
+    let tries: Vec<str> = []
+    if valid_ref(name) { tries.push("refs/heads/$name"); tries.push("refs/tags/$name") }
+    if valid_id(name) { tries.push(name.clone()) }
+    for t in tries {
+        let got = r.git(["rev-parse", "--verify", "--quiet", "--end-of-options", "$t^{commit}"], 200)?
+        if got.code == 0 { return got.text().trim() }
+    }
+    fail web.Error.Missing { what: "There is no branch, tag or commit “$name” here." }
+}
+
+/// The branch a clone checks out. It may not exist yet.
+pub fn Repo.main(r: Repo) -> str needs { std.sys.Process } fails { web.Error } {
+    let head = r.git(["symbolic-ref", "--quiet", "HEAD"], 2000)?.text().trim()
+    if head.starts_with("refs/heads/") { head[11..head.len()].clone() } else { "main" }
+}
+
+pub struct Branch {
+    pub name: str, pub id: str, pub time: i64, pub author: str, pub subject: str,
+    /// Commits it has and `main` does not, and the other way round.
+    pub ahead: u64, pub behind: u64,
+}
+
+/// Every branch, the last changed first. With `main` also how far each is from it, which takes git longer.
+pub fn Repo.branches(r: Repo, main: str) -> Vec<Branch> needs { std.sys.Process } fails { web.Error } {
+    let format = "%(refname)%00%(objectname)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)"
+    if !main.is_empty() { format.push("%00%(ahead-behind:refs/heads/$main)") }
+    let got = r.git(["for-each-ref", "--sort=-committerdate", "--format=$format", "refs/heads"], LIST_BYTES)?
+    if !got.ok() {
+        // Before the first push to it there is no such branch to compare with.
+        return if main.is_empty() { fail web.Error.Broken { what: "git cannot list the branches of ${r.name}" } } else { r.branches("")? }
+    }
+    let out: Vec<Branch> = []
+    for line in got.text().split("\n") {
+        let f = line.split("\u{0}")
+        if f.len() < 5 { continue }
+        let b = Branch {
+            name: f[0][11..f[0].len()].clone(), id: f[1].clone(), time: std.num.parse_i64(f[2]) ?? 0,
+            author: f[3].clone(), subject: f[4].clone(), ahead: 0, behind: 0,
+        }
+        if f.len() > 5 {
+            let n = f[5].split(" ")
+            if n.len() == 2 {
+                b.ahead = std.num.parse_u64(n[0]) ?? 0
+                b.behind = std.num.parse_u64(n[1]) ?? 0
+            }
+        }
+        out.push(b)
+    }
+    out
+}
+
+pub struct Tag { pub name: str, pub time: i64, pub subject: str }
+
+pub fn Repo.tags(r: Repo) -> Vec<Tag> needs { std.sys.Process } fails { web.Error } {
+    let got = r.git(["for-each-ref", "--sort=-creatordate", "--count=200", "--format=%(refname)%00%(creatordate:unix)%00%(contents:subject)", "refs/tags"], LIST_BYTES)?
+    let out: Vec<Tag> = []
+    for line in got.text().split("\n") {
+        let f = line.split("\u{0}")
+        if f.len() == 3 { out.push(Tag { name: f[0][10..f[0].len()].clone(), time: std.num.parse_i64(f[1]) ?? 0, subject: f[2].clone() }) }
+    }
+    out
+}
+
+pub struct Commit { pub id: str, pub parents: Vec<str>, pub author: str, pub time: i64, pub subject: str, pub body: str }
+
+/// Commits from `range` (an id, or `id..id`), newest first; with a path only those that changed it.
+pub fn Repo.log(r: Repo, range: str, path: str, skip: u64, count: u64) -> Vec<Commit> needs { std.sys.Process } fails { web.Error } {
+    let words: Vec<str> = ["log", "-z", "--format=%H%x1f%P%x1f%at%x1f%an%x1f%s%x1f%b", "--skip=$skip", "--max-count=$count", range.clone(), "--"]
+    if !path.is_empty() { words.push(path.clone()) }
+    let got = r.git(words, LIST_BYTES)?
+    if !got.ok() { fail web.Error.Broken { what: "git cannot read the history of ${r.name}" } }
+    let out: Vec<Commit> = []
+    for entry in got.text().split("\u{0}") {
+        let f = entry.split("\u{1f}")
+        if f.len() < 6 { continue }
+        out.push(Commit {
+            id: f[0].clone(), parents: [p.clone() for p in f[1].split(" ") if !p.is_empty()], time: std.num.parse_i64(f[2]) ?? 0,
+            author: f[3].clone(), subject: f[4].clone(), body: f[5].trim(),
+        })
+    }
+    out
+}
+
+pub fn Repo.merge_base(r: Repo, a: str, b: str) -> Option<str> needs { std.sys.Process } fails { web.Error } {
+    let got = r.git(["merge-base", a.clone(), b.clone()], 200)?
+    if got.code == 0 { .Some(got.text().trim()) } else { .None }
+}
+
+/// The number of commits `a` has and `b` does not.
+pub fn Repo.count(r: Repo, a: str, b: str) -> u64 needs { std.sys.Process } fails { web.Error } {
+    std.num.parse_u64(r.git(["rev-list", "--count", "$b..$a"], 100)?.text().trim()) ?? 0
+}
+
+pub struct Entry { pub name: str, pub kind: str, pub mode: str, pub size: str }
+
+/// `.None` when there is no directory of that name. `path` is empty or without a `/` at its end.
+pub fn Repo.entries(r: Repo, commit: str, path: str) -> Option<Vec<Entry>> needs { std.sys.Process } fails { web.Error } {
+    let got = r.git(["ls-tree", "-z", "-l", "$commit:$path"], LIST_BYTES)?
+    if !got.ok() { return .None }
+    let out: Vec<Entry> = []
+    for line in got.text().split("\u{0}") {
+        let tab = line.find("\t") catch { _ => continue() }
+        let facts = line[0..tab].clone()
+        let f = [x.clone() for x in facts.split(" ") if !x.is_empty()]
+        if f.len() < 4 { continue }
+        out.push(Entry { mode: f[0].clone(), kind: f[1].clone(), size: f[3].clone(), name: line[tab + 1..line.len()].clone() })
+    }
+    .Some(out)
+}
+
+/// A path as git stores it. `.` and `..` would mean something else to git.
+pub fn valid_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+pub struct Blob { pub size: u64, pub bytes: Vec<u8> }
+
+/// The file with its size, and its contents if they fit in `limit`.
+pub fn Repo.file(r: Repo, commit: str, path: str, limit: u64) -> Option<Blob> needs { std.sys.Process } fails { web.Error } {
+    let sized = r.git(["cat-file", "-s", "$commit:$path"], 100)?
+    if sized.code != 0 { return .None }
+    let size = std.num.parse_u64(sized.text().trim()) ?? 0
+    if size > limit { return .Some(Blob { size, bytes: [] }) }
+    let got = r.git(["cat-file", "blob", "$commit:$path"], limit + 1)?
+    if got.code != 0 { return .None }
+    .Some(Blob { size, bytes: move got.bytes })
+}
+
+/// What a check said about a commit, as `gitd result add` records it.
+@derive(std.Json)
+pub struct Result { pub commit: str, pub name: str, pub machine: str = "", pub worker: str = "", pub status: str, pub note: str = "", pub time: i64 = 0 }
+
+/// The results of all commits, the newest first. gitd keeps them as `<commit>/<name>/<worker>.json` on
+/// the branches `agent/<machine>/_results`.
+pub fn Repo.results(r: Repo, branches: Vec<Branch>) -> Vec<Result> needs { std.sys.Process } fails { web.Error } {
+    let words: Vec<str> = ["grep", "-z", "-I", "-e", "\"status\""]
+    let known = words.len()
+    for b in branches { if is_results(b.name) { words.push("refs/heads/${b.name}") } }
+    if words.len() == known { return [] }
+    words.push("--")
+    let out: Vec<Result> = []
+    for line in r.git(words, LIST_BYTES)?.text().split("\n") {
+        let f = line.split("\u{0}")
+        if f.len() != 2 { continue }
+        let read: Option<Result> = try std.json.decode<Result>(f[1])
+        let .Some(found) = read else { continue }
+        // Where it lies counts, not what it says about itself.
+        let place = f[0].split(":")
+        if place.len() != 2 { continue }
+        let owner = place[0].split("/")
+        found.commit = place[1].split("/")[0].clone()
+        found.machine = if owner.len() > 3 { owner[3].clone() } else { "" }
+        out.push(found.clone())
+    }
+    out.sort_by({ (a: Result, b: Result) -> std.Ordering => b.time.cmp(a.time) })
+    out
+}
+
+pub fn is_results(branch: str) -> bool { branch.starts_with("agent/") && branch.ends_with("/_results") }

@@ -1,0 +1,69 @@
+// What gitd says about its workers, swarms and the other keepers, through the commands and JSON open to any
+// program. A page does without what cannot be had: gitd-swarm may not be installed.
+namespace web.gitd
+
+const ANSWER_BYTES: u64 = 16_000_000
+
+pub struct Gitd { pub program: str, pub root: str, pub env: Vec<str> = [] }
+
+/// A line of `gitd worker ps --json`; it has more fields than these.
+@derive(std.Json)
+pub struct Worker {
+    pub id: str, pub repo: str, pub branch: str, pub task: str = "", pub note: str = "", pub created: i64 = 0, pub last_active: i64 = 0,
+    /// saved (nobody works there), running, orphan or closing
+    pub state: str = "",
+}
+
+@derive(std.Json)
+pub struct Task { pub task: u64, pub title: str = "", pub state: str = "", pub attempt: u64 = 0, pub branch: str = "", pub error: str = "", pub listed: bool = true }
+
+@derive(std.Json)
+pub struct Swarm { pub name: str, pub repo: str, pub running: bool, pub note: str = "", pub tasks: Vec<Task> = [] }
+
+@derive(std.Json)
+pub struct Peer { pub name: str, pub last_ok: i64 = 0, pub failures: u64 = 0, pub error: str = "" }
+
+@derive(std.Json)
+pub struct Stuck { pub repo: str, pub r#ref: str, pub reason: str = "" }
+
+@derive(std.Json)
+pub struct Sync { pub node: str = "", pub running: bool = false, pub held: Vec<Stuck> = [], pub blocked: Vec<Stuck> = [], pub peers: Vec<Peer> = [] }
+
+/// The gitd that started us, else the one on PATH.
+pub fn here(root: str) -> Gitd needs { std.sys.Env } { Gitd { program: std.sys.Env.var("GITD_PROGRAM") ?? "gitd", root: root.clone(), env: web.git.environment() } }
+
+fn Gitd.ask(g: Gitd, words: Vec<str>) -> str needs { std.sys.Process } fails { web.Error } {
+    let args: Vec<str> = ["--root", g.root.clone()]
+    for w in words { args.push(w.clone()) }
+    let got = web.git.run(g.program, args, g.env, ANSWER_BYTES)?
+    if got.code != 0 || got.cut { fail web.Error.Broken { what: "`gitd ${std.text.join(words, " ")}` ended with status ${got.code}" } }
+    got.text()
+}
+
+/// The names of the repositories, which is also the check that one exists.
+pub fn Gitd.repos(g: Gitd) -> Vec<str> needs { std.sys.Process } fails { web.Error } {
+    let text = g.ask(["repos", "--json"])?
+    try { std.json.decode<Vec<str>>(text)? } catch { _ => fail web.Error.Broken { what: "cannot read what `gitd repos --json` says" } }
+}
+
+pub fn Gitd.repo(g: Gitd, name: str) -> web.git.Repo needs { std.sys.Process } fails { web.Error } {
+    if !g.repos()?.contains(name) { fail web.Error.Missing { what: "There is no repository “$name” here." } }
+    g.open(name)
+}
+
+/// For a name that came from `repos`.
+pub fn Gitd.open(g: Gitd, name: str) -> web.git.Repo { web.git.Repo { name: name.clone(), dir: "${g.root}/repos/$name.git", env: g.env.clone() } }
+
+pub fn Gitd.workers(g: Gitd) -> Vec<Worker> needs { std.sys.Process } {
+    let read: Option<Vec<Worker>> = try std.json.decode<Vec<Worker>>(g.ask(["worker", "ps", "--json"]) ?? "[]")
+    read ?? []
+}
+
+pub fn Gitd.swarms(g: Gitd) -> Vec<Swarm> needs { std.sys.Process } {
+    let read: Option<Vec<Swarm>> = try std.json.decode<Vec<Swarm>>(g.ask(["swarm", "status", "--json"]) ?? "[]")
+    read ?? []
+}
+
+pub fn Gitd.sync(g: Gitd) -> Option<Sync> needs { std.sys.Process } {
+    try std.json.decode<Sync>(g.ask(["sync", "status", "--json"]) ?? "")
+}

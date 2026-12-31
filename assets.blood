@@ -1,0 +1,81 @@
+// The stylesheet and the one script. Pages work without the script; it only refreshes them.
+namespace web.assets
+
+pub const ICON: str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="none" stroke="rgb(34,88,156)" stroke-width="2"><path d="M4 4v8M4 9c5 0 8-1 8-4"/><circle cx="4" cy="3" r="1.6"/><circle cx="12" cy="4" r="1.6"/><circle cx="4" cy="13" r="1.6"/></g></svg>"#
+
+pub const CSS: str = r#":root { color-scheme: light dark; --bg: #fbfaf7; --panel: #fff; --ink: #22252a; --dim: #6a6f78; --line: #e2dfd7; --link: #22589c;
+  --good: #1f7a45; --bad: #b3312a; --warn: #8f5f00; --add: #e3f5e8; --del: #fce8e6; --hunk: #eef2f8; --mark: #fff3c4; }
+@media (prefers-color-scheme: dark) { :root { --bg: #16181c; --panel: #1d2025; --ink: #dfe2e7; --dim: #949aa5; --line: #31353d; --link: #86b4f0;
+  --good: #66c98c; --bad: #f08a83; --warn: #e0b04c; --add: #17351f; --del: #43201f; --hunk: #222a37; --mark: #4b4117; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+a { color: var(--link); text-decoration: none; } a:hover { text-decoration: underline; }
+header { padding: 12px 24px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+header .home { font-weight: 700; } header .sep { color: var(--dim); }
+nav { padding: 0 24px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; gap: 20px; }
+nav a { padding: 8px 0; color: var(--dim); } nav a.on { color: var(--ink); border-bottom: 2px solid var(--link); }
+main { max-width: 1180px; margin: 0 auto; padding: 20px 24px 60px; }
+h1 { font-size: 21px; margin: 4px 0 8px; overflow-wrap: anywhere; } h2 { font-size: 16px; margin: 28px 0 8px; } h2 .n { color: var(--dim); font-weight: 400; }
+.dim { color: var(--dim); } .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); } .r { text-align: right; } .nw { white-space: nowrap; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+table.list { width: 100%; border-collapse: collapse; } table.list td, table.list th { padding: 7px 14px; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+table.list tr:first-child td, table.list tr:first-child th { border-top: 0; } table.list th { color: var(--dim); font-weight: 500; font-size: 13px; }
+td.name { font-weight: 500; min-width: 90px; max-width: 420px; overflow-wrap: break-word; } td.subject { overflow-wrap: anywhere; }
+.pill { display: inline-block; font-size: 12px; line-height: 18px; padding: 0 8px; border-radius: 9px; border: 1px solid currentColor; white-space: nowrap; margin-right: 4px; }
+.note { background: var(--mark); padding: 10px 14px; border-radius: 8px; margin: 12px 0; }
+.bar { display: block; width: 100%; height: 8px; border-radius: 4px; background: var(--line); margin: 6px 0; }
+.bar .done { fill: var(--good); } .bar .failed { fill: var(--bad); } .bar .running { fill: var(--link); }
+summary { cursor: pointer; } details > summary { padding: 8px 14px; } .plain > summary { padding: 8px 0; color: var(--dim); }
+code, pre, table.code { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; } pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.message { padding: 12px 14px; } pre.cmd { padding: 10px 14px; user-select: all; }
+.file { margin: 14px 0; } .file > summary { background: var(--hunk); overflow-wrap: anywhere; }
+.scroll { overflow-x: auto; }
+table.code { border-collapse: collapse; width: 100%; } table.code td { padding: 0 10px; white-space: pre; tab-size: 4; }
+table.code td.no { width: 1%; text-align: right; color: var(--dim); user-select: none; border-right: 1px solid var(--line); } table.code td.no a { color: inherit; }
+tr.add td { background: var(--add); } tr.del td { background: var(--del); } tr.hunk td { background: var(--hunk); color: var(--dim); } tr:target td { background: var(--mark); }
+.k { color: #8250a8; } .s { color: #1f7a45; } .c { color: var(--dim); font-style: italic; } .d { color: #0b6e8f; } .f { color: #22589c; }
+@media (prefers-color-scheme: dark) { .k { color: #c39af0; } .s { color: #8fd0a4; } .d { color: #7cc8e6; } .f { color: #86b4f0; } }
+.md { padding: 8px 28px 24px; } .md h1, .md h2 { border-bottom: 1px solid var(--line); padding-bottom: 4px; } .md pre { background: var(--hunk); padding: 10px 14px; border-radius: 6px; }
+.md table { border-collapse: collapse; } .md td, .md th { border: 1px solid var(--line); padding: 4px 10px; } .md img { max-width: 100%; }
+.pages { margin: 14px 0; display: flex; gap: 20px; }
+"#
+
+// While a page with `data-live` can be seen it is fetched again every few seconds, and replaced when it changed.
+pub const JS: str = r#""use strict";
+const EVERY = 4000;
+function ages(root) {
+  for (const t of root.querySelectorAll("time")) {
+    const s = (Date.now() - Date.parse(t.dateTime)) / 1000;
+    const [n, unit] = s < 60 ? [0, ""] : s < 3600 ? [s / 60, "minute"] : s < 86400 ? [s / 3600, "hour"] : s < 86400 * 60 ? [s / 86400, "day"] : [-1, ""];
+    if (n < 0) continue;
+    t.title = new Date(t.dateTime).toLocaleString();
+    const k = Math.floor(n);
+    t.textContent = k ? k + " " + unit + (k > 1 ? "s" : "") + " ago" : "just now";
+  }
+}
+let last = null, busy = false;
+async function refresh() {
+  const main = document.querySelector("main[data-live]");
+  if (!main || document.hidden || busy || !getSelection().isCollapsed) return;
+  busy = true;
+  try {
+    const got = await fetch(location.pathname + location.search, { cache: "no-cache" });
+    const text = got.ok ? await got.text() : null;
+    const stale = document.getElementById("stale");
+    stale.hidden = got.ok;
+    if (text !== null && text !== last) {
+      const fresh = new DOMParser().parseFromString(text, "text/html").querySelector("main");
+      if (fresh) {
+        const open = new Map([...main.querySelectorAll("details[id]")].map(d => [d.id, d.open]));
+        for (const d of fresh.querySelectorAll("details[id]")) if (open.has(d.id)) d.open = open.get(d.id);
+        main.replaceChildren(...fresh.childNodes);
+      }
+      last = text;
+    }
+  } catch { document.getElementById("stale").hidden = false; }
+  busy = false;
+  ages(document);
+}
+ages(document);
+if (document.querySelector("main[data-live]")) { refresh(); setInterval(refresh, EVERY); document.addEventListener("visibilitychange", refresh); }
+"#

@@ -1,0 +1,191 @@
+// Directories, files and history.
+namespace web.files
+
+const TEXT_BYTES: u64 = 2_000_000
+const README_BYTES: u64 = 500_000
+const LINES: u64 = 20_000
+const LINE_BYTES: u64 = 4000
+const RAW_BYTES: u64 = 30_000_000
+const PER_PAGE: u64 = 50
+
+/// What the address calls HEAD is the default branch.
+fn named(repo: web.git.Repo, ref: str) -> str needs { std.sys.Process } fails { web.Error } { if ref == "HEAD" { repo.main()? } else { ref.clone() } }
+
+fn crumbs(mut h: web.html.Html, name: str, ref: str, path: str) {
+    h.raw("<h1><a href=\"${web.url.at(name, "files", ref, "")}\">")
+    h.text(name)
+    h.raw("</a>")
+    let sofar = ""
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        sofar.push(parts[i])
+        h.raw(" / ")
+        if i + 1 < parts.len() {
+            sofar.push("/")
+            h.link(web.url.at(name, "files", ref, sofar), parts[i])
+        } else { h.text(parts[i]) }
+    }
+    h.raw("</h1>")
+}
+
+fn missing(path: str, ref: str) -> web.Error { web.Error.Missing { what: "There is no “$path” in ${web.page.short_ref(ref)}." } }
+
+pub fn page(g: web.gitd.Gitd, name: str, asked: str, path: str) -> web.page.Page needs { std.sys.Process } fails { web.Error } {
+    let repo = g.repo(name)?
+    let ref = named(repo, asked)?
+    let id = repo.commit(ref)?
+    let clean = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    if !clean.is_empty() && !web.git.valid_path(clean) { fail missing(path, ref) }
+    let h = web.html.Html.new()
+    crumbs(mut h, name, ref, path)
+    if repo.entries(id, clean)? is .Some(list) { directory(mut h, repo, id, ref, clean, list)? }
+    else { file(mut h, repo, id, ref, clean)? }
+    web.page.Page { title: "${if clean.is_empty() { "Files" } else { clean }} · $name", repo: name.clone(), ref, tab: "files", body: h }
+}
+
+fn directory(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: str, list: Vec<web.git.Entry>)
+    needs { std.sys.Process } fails { web.Error }
+{
+    let front = if path.is_empty() { "" } else { "$path/" }
+    let readme = ""
+    h.raw("<div class=\"panel\"><table class=\"list\">")
+    for want_dirs in [true, false] {
+        for e in list {
+            let dir = e.kind == "tree"
+            if dir != want_dirs { continue }
+            h.raw("<tr><td class=\"name\">")
+            let shown = if dir { "${e.name}/" } else { e.name }
+            // A name that is not UTF-8 cannot be asked for by its address, and a submodule is not here.
+            if e.name.contains("\u{FFFD}") || e.name.contains("\\") || e.kind == "commit" { h.text(shown) }
+            else { h.link(web.url.at(repo.name, "files", ref, "$front$shown"), shown) }
+            h.raw("</td><td class=\"dim\">")
+            h.text(match e.mode { "120000" => "link", "100755" => "executable", "160000" => "submodule", _ => "" })
+            h.raw("</td><td class=\"dim r nw\">")
+            if e.kind == "blob" { h.text(size(std.num.parse_u64(e.size) ?? 0)) }
+            h.raw("</td></tr>")
+            if e.kind == "blob" && e.mode != "120000" && std.text.ascii_lower_str(e.name) == "readme.md" { readme = e.name.clone() }
+        }
+    }
+    h.raw("</table></div>")
+    if readme.is_empty() { return }
+    if repo.file(id, "$front$readme", README_BYTES)? is .Some(b) {
+        if b.size > README_BYTES { return }
+        h.raw("<div class=\"panel file md\">")
+        h.raw(markdown(std.text.from_utf8_lossy(b.bytes.view_of())))
+        h.raw("</div>")
+    }
+}
+
+/// The `md` package escapes HTML in the text and drops links that are not web, mail or relative ones.
+fn markdown(text: str) -> str { md.to_html_with(text, md.Options.gfm()) }
+
+pub fn size(n: u64) -> str {
+    if n < 1000 { "$n B" } else if n < 1_000_000 { "${n / 1000} kB" } else { "${n / 1_000_000} MB" }
+}
+
+fn extension(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() < 2 { "" } else { std.text.ascii_lower_str(parts[parts.len() - 1]) }
+}
+
+/// The type of a picture the browser shows, else empty.
+fn picture(path: str) -> str {
+    match extension(path) {
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "svg" => "image/svg+xml", "ico" => "image/x-icon",
+        _ => "",
+    }
+}
+
+fn is_binary(bytes: [u8]) -> bool { std.bytes.find_byte(bytes, 0, std.num.min<u64>(bytes.len, 8000), 0) < std.num.min<u64>(bytes.len, 8000) }
+
+fn file(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: str) needs { std.sys.Process } fails { web.Error } {
+    let .Some(b) = repo.file(id, path, TEXT_BYTES)? else { fail missing(path, ref) }
+    let raw = web.url.at(repo.name, "raw", ref, path)
+    h.raw("<p class=\"dim\">${size(b.size)} · ")
+    h.link(raw, "raw")
+    h.raw(" · ")
+    h.link(web.url.at(repo.name, "log", ref, path), "history")
+    h.raw("</p>")
+    if !picture(path).is_empty() { h.raw("<div class=\"panel md\"><p><img src=\"$raw\" alt=\"\"></p></div>") }
+    if b.size > TEXT_BYTES { h.raw("<p>Too large to show here.</p>"); return }
+    if is_binary(b.bytes.view_of()) {
+        if picture(path).is_empty() { h.raw("<p>Not text.</p>") }
+        return
+    }
+    let text = std.text.from_utf8_lossy(b.bytes.view_of())
+    if extension(path) == "md" && b.size <= README_BYTES {
+        h.raw("<div class=\"panel md\">")
+        h.raw(markdown(text))
+        h.raw("</div><details class=\"plain\" id=\"source\"><summary>Source</summary>")
+        code(mut h, text, path)
+        h.raw("</details>")
+    } else { code(mut h, text, path) }
+}
+
+fn code(mut h: web.html.Html, text: str, path: str) {
+    let ext = extension(path)
+    let lexer = syntax.start(match ext { "h" | "hh" | "inl" | "m" => "c", "json" | "jsonl" => "json", "htm" | "html" | "css" | "xml" => "generic", "cs" | "java" | "go" => "generic", _ => ext })
+    let spans: Vec<syntax.Span> = []
+    h.raw("<div class=\"panel scroll\"><table class=\"code\">")
+    let lines = text.split("\n")
+    // The part after the last newline is no line of its own.
+    let count = if lines.len() > 1 && lines[lines.len() - 1].is_empty() { lines.len() - 1 } else { lines.len() }
+    for i in 0..std.num.min<u64>(count, LINES) {
+        let no = i + 1
+        h.raw("<tr id=\"L$no\"><td class=\"no\"><a href=\"#L$no\">$no</a></td><td>")
+        let line = web.words.cut(if lines[i].ends_with("\r") { lines[i][0..lines[i].len() - 1].clone() } else { lines[i].clone() }, LINE_BYTES)
+        syntax.lex_line(mut lexer, line, mut spans)
+        let done: u64 = 0
+        for s in spans {
+            if s.end <= done || s.end > line.len() || !line.is_char_boundary(s.end) { continue }
+            h.el_if(tone(s.tone), line[done..s.end])
+            done = s.end
+        }
+        h.text(line[done..line.len()])
+        h.raw("</td></tr>\n")
+    }
+    h.raw("</table></div>")
+    if count > LINES { h.raw("<p>The first $LINES of $count lines.</p>") }
+}
+
+fn tone(t: syntax.Tone) -> str {
+    match t {
+        .Keyword => "k", .StringLit => "s", .Comment => "c", .Number | .Constant | .Type => "d", .Function => "f",
+        _ => "",
+    }
+}
+
+pub struct Raw { pub kind: str, pub bytes: Vec<u8> }
+
+/// The bytes of a file. Everything but pictures is sent as plain text or as a download, never as a page.
+pub fn raw(g: web.gitd.Gitd, name: str, asked: str, path: str) -> Raw needs { std.sys.Process } fails { web.Error } {
+    let repo = g.repo(name)?
+    let ref = named(repo, asked)?
+    let id = repo.commit(ref)?
+    if !web.git.valid_path(path) { fail missing(path, ref) }
+    let .Some(b) = repo.file(id, path, RAW_BYTES)? else { fail missing(path, ref) }
+    if b.size > RAW_BYTES { fail web.Error.Broken { what: "$path has ${size(b.size)}, too much to send from here. Clone the repository to get it." } }
+    let kind = picture(path)
+    if kind.is_empty() { kind = if is_binary(b.bytes.view_of()) { "application/octet-stream" } else { "text/plain; charset=utf-8" } }
+    Raw { kind, bytes: move b.bytes }
+}
+
+pub fn log(g: web.gitd.Gitd, name: str, asked: str, path: str, skip: u64) -> web.page.Page needs { std.sys.Process } fails { web.Error } {
+    let repo = g.repo(name)?
+    let ref = named(repo, asked)?
+    let id = repo.commit(ref)?
+    if !path.is_empty() && !web.git.valid_path(path) { fail missing(path, ref) }
+    let h = web.html.Html.new()
+    if !path.is_empty() { crumbs(mut h, name, ref, path) }
+    let list = repo.log(id, path, skip, PER_PAGE + 1)?
+    let more = list.len() > PER_PAGE
+    if more { list.truncate(PER_PAGE) }
+    if list.is_empty() { h.raw("<p>No commits here.</p>") } else { web.page.commit_rows(mut h, name, list, repo.results(repo.branches("")?)?) }
+    let here = web.url.at(name, "log", ref, path)
+    h.raw("<p class=\"pages\">")
+    if skip > 0 { h.link(if skip <= PER_PAGE { here } else { "$here?skip=${skip - PER_PAGE}" }, "Newer") }
+    if more { h.link("$here?skip=${skip + PER_PAGE}", "Older") }
+    h.raw("</p>")
+    web.page.Page { title: "History · $name", repo: name.clone(), ref, tab: "log", live: skip == 0, body: h }
+}

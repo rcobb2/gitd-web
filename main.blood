@@ -1,0 +1,71 @@
+// `gitd-web`, also reached as `gitd web`: shows the repositories of a gitd keeper in a browser.
+namespace web
+
+@derive(Show, Eq)
+pub enum Error {
+    /// Nothing of that name.
+    Missing { what: str },
+    Slow { what: str },
+    Broken { what: str },
+}
+
+const USAGE: str = """
+usage: gitd web [--port N] [--host NAME [--user LOGIN]...]
+
+Shows the repositories of the keeper on this machine at http://localhost:9480/. It only reads.
+
+  --port N       listen on another port of 127.0.0.1
+  --host NAME    also answer to this name, for `tailscale serve` or another proxy on this machine
+  --user LOGIN   under that name, answer only this Tailscale user; may be given more than once
+  --root DIR     gitd's directory
+"""
+
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+fn options(args: Vec<str>) -> Option<web.serve.Site> needs { std.sys.Env } {
+    let root = std.sys.Env.var("GITD_ROOT") ?? "${std.sys.Env.var("HOME") ?? "."}/.gitd"
+    let site = web.serve.Site { gitd: web.gitd.here(""), port: 9480 }
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 >= args.len() || args[i + 1].is_empty() { return .None }
+        let value = args[i + 1].clone()
+        match args[i] {
+            "--root" => root = value,
+            "--host" => site.hosts.push(std.text.ascii_lower_str(value)),
+            "--user" => site.users.push(std.text.ascii_lower_str(value)),
+            "--port" => {
+                let n = std.num.parse_u64(value) ?? 0
+                if n == 0 || n > 65535 { return .None }
+                site.port = n.to_u16()
+            },
+            _ => return .None,
+        }
+        i += 2
+    }
+    if !site.users.is_empty() && site.hosts.is_empty() { return .None }
+    site.gitd = web.gitd.here(root)
+    .Some(site)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+            return 0
+        }
+        let .Some(site) = options(args) else {
+            std.sys.Stdio.eprintln(USAGE.trim())
+            return 2
+        }
+        if !(std.sys.Fs.exists("${site.gitd.root}/repos") ?? false) {
+            std.sys.Stdio.eprintln("gitd-web: no keeper's repositories in ${site.gitd.root}; run this where `gitd serve` runs, or give --root")
+            return 1
+        }
+        let port = site.port
+        try { web.serve.run(move site)?; 0 } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("gitd-web: cannot listen on port $port: $kind $path"); 1 },
+            http.WorkerLimitExceeded { .. } => { std.sys.Stdio.eprintln("gitd-web: this machine has too few threads"); 1 },
+        }
+    }
+}

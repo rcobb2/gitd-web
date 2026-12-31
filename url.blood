@@ -1,0 +1,105 @@
+// Addresses of pages: /REPO, /REPO/-/branch/REF, /REPO/-/commit/ID, /REPO/-/log|files|raw/REF/PATH.
+// A `/` in a branch name is written `~`, which git allows in no name.
+namespace web.url
+
+priv const HEX: str = "0123456789ABCDEF"
+
+priv fn encode(text: str, slash: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = text
+    let hex: [u8] = HEX
+    for c in b {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+        if plain { out.push_byte(c) }
+        else if c == '/' { out.push_str(slash) }
+        else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4).to_u64()])
+            out.push_byte(hex[(c & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - 48) }
+    else if c >= 'a' && c <= 'f' { .Some(c - 87) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 55) }
+    else { .None }
+}
+
+/// `.None` for a bad escape, a NUL or what is not UTF-8.
+pub fn decode(text: str) -> Option<str> {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < b.len {
+        let c = b[at]
+        if c == '%' {
+            if at + 2 >= b.len { return .None }
+            let .Some(hi) = nibble(b[at + 1]) else { return .None }
+            let .Some(lo) = nibble(b[at + 2]) else { return .None }
+            c = hi * 16 + lo
+            at += 2
+        }
+        if c == 0 { return .None }
+        out.push_byte(c)
+        at += 1
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn repo(name: str) -> str { "/${encode(name, "/")}" }
+pub fn branch(name: str, ref: str) -> str { "${repo(name)}/-/branch/${encode(ref, "~")}" }
+pub fn commit(name: str, id: str) -> str { "${repo(name)}/-/commit/${encode(id, "~")}" }
+/// `kind` is `log`, `files` or `raw`. A directory's `path` ends in `/`, so that links in its README work.
+pub fn at(name: str, kind: str, ref: str, path: str) -> str { "${repo(name)}/-/$kind/${encode(ref, "~")}/${encode(path, "/")}" }
+
+/// What an address asks for.
+@derive(Eq, Show)
+pub struct Asked { pub repo: str, pub kind: str, pub ref: str, pub path: str }
+
+/// Splits the path of a request, given without its first `/`.
+pub fn parse(path: str) -> Option<Asked> {
+    let mark = path.find("/-/") catch { _ => {
+        let .Some(whole) = decode(trim_slash(path)) else { return .None }
+        return .Some(Asked { repo: whole, kind: "", ref: "", path: "" })
+    } }
+    let .Some(name) = decode(path[0..mark]) else { return .None }
+    let tail = path[mark + 3..path.len()].clone()
+    let parts = tail.split("/")
+    if parts.len() < 2 { return .None }
+    let .Some(ref) = decode(parts[1].replace("~", "/")) else { return .None }
+    let rest = ""
+    for i in 2..parts.len() {
+        if i > 2 { rest.push("/") }
+        rest.push(parts[i])
+    }
+    let .Some(file) = decode(rest) else { return .None }
+    .Some(Asked { repo: name, kind: parts[0].clone(), ref, path: file })
+}
+
+priv fn trim_slash(path: str) -> str { if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() } }
+
+/// The number given as `name=123` in a query, else 0.
+pub fn number(query: str, name: str) -> u64 {
+    for part in query.split("&") {
+        if part.starts_with("$name=") && part.len() < name.len() + 11 {
+            return std.num.parse_u64(part[name.len() + 1..part.len()]) ?? 0
+        }
+    }
+    0
+}
+
+test "an address leads back to what it names" {
+    let made = at("group/app", "files", "card/t_1 \"x\"", "src/a b%.md")
+    assert made == "/group/app/-/files/card~t_1%20%22x%22/src/a%20b%25.md"
+    assert parse(made[1..made.len()]) == .Some(Asked { repo: "group/app", kind: "files", ref: "card/t_1 \"x\"", path: "src/a b%.md" })
+    assert parse("app/") == .Some(Asked { repo: "app", kind: "", ref: "", path: "" })
+    assert parse("app/-/files/main/docs/") == .Some(Asked { repo: "app", kind: "files", ref: "main", path: "docs/" })
+    assert branch("app", "é") == "/app/-/branch/%C3%A9"
+    for bad in ["app/-/files/%", "app/-/files/%zz", "app/-/x", "a%00", "app/-/log/%ff"] { assert parse(bad) == .None }
+    assert number("a=1&skip=50", "skip") == 50
+    assert number("skip=99999999999999999999", "skip") == 0
+    assert number("skip=-1", "skip") == 0
+}

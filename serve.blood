@@ -1,0 +1,159 @@
+// Takes requests, checks who asks, and hands them to the pages. Everything here only reads.
+namespace web.serve
+
+pub struct Site {
+    pub gitd: web.gitd.Gitd,
+    pub port: u16,
+    /// Names besides localhost under which a browser may ask, such as that of `tailscale serve`.
+    pub hosts: Vec<str> = [],
+    /// Who may use those names, as Tailscale calls them. Empty: whoever can reach them.
+    pub users: Vec<str> = [],
+}
+
+// Pages wait for git, so several are made at once. More than fit wait or are told to come back.
+const WORKERS: u64 = 6
+const WAITING: u64 = 48
+const RESPONSE_BYTES: u64 = 64_000_000
+
+// Nothing a repository holds can run here or load anything from elsewhere.
+const PAGE_POLICY: str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+const RAW_POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+
+enum Door { Open, WrongName, WrongUser }
+
+/// A page elsewhere can point its own name at 127.0.0.1 and have a browser ask here. It then sends that
+/// name, so only known ones are answered.
+fn door(site: Site, host: str, user: str) -> Door {
+    let low = std.text.ascii_lower_str(host)
+    let name = if low.starts_with("[") {
+        let end = low.find("]") catch { _ => return Door.WrongName }
+        low[0..end + 1].clone()
+    } else { low.split(":")[0].clone() }
+    if name == "localhost" || name == "127.0.0.1" || name == "[::1]" { return Door.Open }
+    if !site.hosts.contains(name) { return Door.WrongName }
+    if site.users.is_empty() || site.users.contains(std.text.ascii_lower_str(user)) { Door.Open } else { Door.WrongUser }
+}
+
+test "who gets in" {
+    let site = Site { gitd: web.gitd.Gitd { program: "gitd", root: "/r" }, port: 1, hosts: ["box.example.ts.net"], users: ["ada@example.com"] }
+    assert door(site, "localhost:9480", "") is .Open
+    assert door(site, "127.0.0.1", "") is .Open
+    assert door(site, "[::1]:9480", "") is .Open
+    assert door(site, "box.example.ts.net:443", "Ada@example.com") is .Open
+    assert door(site, "BOX.example.ts.net", "") is .WrongUser
+    assert door(site, "box.example.ts.net", "eve@example.com") is .WrongUser
+    for bad in ["evil.example", "127.0.0.1.evil.example", "localhost.evil.example", "", "[", "[::1", ":80"] { assert door(site, bad, "ada@example.com") is .WrongName }
+}
+
+fn headers(move r: http.Response, policy: str) -> http.Response {
+    r.with_header("Content-Security-Policy", policy).with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer").with_header("Cross-Origin-Resource-Policy", "same-origin").with_header("X-Frame-Options", "DENY")
+}
+
+fn respond(status: u16, kind: str, policy: str, move bytes: Vec<u8>, known: str) -> http.Response {
+    // The same contents get the same tag, so a page that is watched is only sent again when it changed.
+    let tag = "\"${std.hash.xxh64(bytes.view_of(), 0)}-${bytes.len()}\""
+    let same = status == 200 && known == tag
+    let reply = if same { http.Response.empty(304) } else { http.Response.bytes(status, move bytes).with_content_type(kind) }
+    headers(move reply, policy).with_header("ETag", tag).with_header("Cache-Control", "no-cache")
+}
+
+fn show(status: u16, move p: web.page.Page, known: str) -> http.Response {
+    respond(status, "text/html; charset=utf-8", PAGE_POLICY, web.page.render(move p), known)
+}
+
+fn answer(site: Site, path: str, query: str, image: bool, known: str) -> http.Response needs { std.sys.Process, std.sys.Clock } {
+    if path == "/-/style.css" { return respond(200, "text/css; charset=utf-8", PAGE_POLICY, std.bytes.of_str(web.assets.CSS), known) }
+    if path == "/-/live.js" { return respond(200, "text/javascript; charset=utf-8", PAGE_POLICY, std.bytes.of_str(web.assets.JS), known) }
+    if path == "/-/icon.svg" { return respond(200, "image/svg+xml", PAGE_POLICY, std.bytes.of_str(web.assets.ICON), known) }
+    let g = site.gitd
+    try {
+        if path == "/" { return show(200, web.home.page(g)?, known) }
+        let .Some(a) = web.url.parse(path[1..path.len()]) else { fail web.Error.Missing { what: "There is no such page." } }
+        if a.kind == "raw" || (a.kind == "files" && image) {
+            let web.files.Raw { kind, bytes } = web.files.raw(g, a.repo, a.ref, a.path)?
+            return respond(200, kind, RAW_POLICY, move bytes, known)
+        }
+        let page = match a.kind {
+            "" => web.branches.page(g, a.repo)?,
+            "branch" => web.branches.one(g, a.repo, a.ref)?,
+            "commit" => web.diff.commit(g, a.repo, a.ref)?,
+            "files" => web.files.page(g, a.repo, a.ref, a.path)?,
+            "log" => web.files.log(g, a.repo, a.ref, a.path, web.url.number(query, "skip"))?,
+            _ => fail web.Error.Missing { what: "There is no such page." },
+        }
+        show(200, move page, known)
+    } catch { e => {
+        let (code, page) = web.page.failure(e)
+        show(code, move page, "")
+    } }
+}
+
+fn refused(what: str) -> http.Response { headers(http.Response.text(403, "gitd-web: $what\n"), PAGE_POLICY) }
+
+fn handle(site: Site, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Clock } {
+    if http.unmatched_response(req) is .Some(no) { return headers(no, PAGE_POLICY) }
+    match door(site, req.header("host") ?? "", req.header("tailscale-user-login") ?? "") {
+        .Open => {},
+        .WrongName => return refused("this name is not known here; add it with --host"),
+        .WrongUser => return refused("not for you"),
+    }
+    let path: Option<str> = try std.bytes.to_str(req.path())
+    let query: Option<str> = try std.bytes.to_str(req.query())
+    answer(site, path ?? "/-/-", query ?? "", (req.header("sec-fetch-dest") ?? "") == "image", req.header("if-none-match") ?? "")
+}
+
+layer Pages(move site: Site): http.WorkerHandler needs { std.sys.Process, std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(handle(site, req)) }
+}
+
+layer Routes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", 1, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/*rest", 2, .Worker { max_bytes: .Some(0) })?
+    }
+    // Only what matched no route comes here.
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(headers(http.unmatched_response(req) ?? http.Response.status(503), PAGE_POLICY))
+    }
+}
+
+fn listen(port: u16, signals: std.sys.SignalWatcher)
+    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, drain_ms: 2000 })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("gitd-web: http://localhost:$port/")
+    server.run_on_signals(signals) catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        _ => fail std.sys.io(.Invalid, "routes"),
+    }
+}
+
+pub fn run(move site: Site)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, http.WorkerLimitExceeded }
+{
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let port = site.port
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: WAITING, retry_after_secs: .Some(2) }, workers: WORKERS, max_response_bytes: RESPONSE_BYTES,
+    })?
+    defer pool.release()
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None, Pages(move site) } {
+        scope {
+            let working = fork { pool.run() }
+            provide { http.WorkerLane.FromPool(pool), Routes } {
+                let served = try { listen(port, signals)? }
+                pool.close()
+                std.tasks.Task.join_ok(move working)
+                match served {
+                    .Ok(_) => {},
+                    .Err(e) => fail e,
+                }
+            }
+        }
+    }
+}
