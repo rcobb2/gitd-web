@@ -35,8 +35,9 @@ and the `garbage` case asks for 1500 odd addresses.
 
 ## Untrusted contents
 
-- Anybody who can push can write commits that git itself never would. One of them must not hide the others: dates are read
-  as text, as git gives up on some, and a list with huge messages is asked for again without them.
+- Anybody who can push can write commits that git itself never would, and git ends its list at the first one it cannot
+  read. So `for-each-ref` only gives names, ids and sizes, and what a list shows of a commit is read from the object as it
+  is (`cat-file --batch`), without the large ones. A bad commit costs its own row, not the others'.
 - A full id always means that object. A branch or tag called like it, or a pushed `refs/replace/`, does not count.
 - git runs without the user's and the system's settings, and never runs a configured diff, filter, pager or hook.
 
@@ -44,7 +45,8 @@ and the `garbage` case asks for 1500 odd addresses.
   numbers, and the output of `md`, which escapes HTML and drops links that are not relative, web or mail.
 - The Content-Security-Policy allows only our own style, script and pictures: no inline scripts or styles. `raw` files are
   sent as text, as a download or as a picture, in a sandbox.
-- `md` repeats the address and title of a link at every use. A file in which that could add up is shown as text.
+- A few kB of Markdown can stand for gigabytes of HTML. `gitd-web --markdown`, started for each file, converts it with
+  500 MB of memory, 5 seconds and 2 MB of output. A file that needs more is shown as text.
 - Commands offered for pasting are quoted for the shell, and name the commit that was shown.
 
 ## Limits

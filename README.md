@@ -45,7 +45,8 @@ Under that name only the `--user`s get in. Without `--user`, whoever your tailne
 Another proxy works as well, but has to check who asks by itself: use `--host` without `--user`.
 
 Agents write what these pages show, so nothing from a repository is trusted: it cannot run scripts, load anything from
-elsewhere or pass for part of the page. Characters that would make code read differently than it runs are made visible.
+elsewhere or pass for part of the page. Characters that cannot be seen or that reorder text are written out, such as
+`[U+202E]`, unless a script or an emoji needs them there.
 
 ## Limits
 

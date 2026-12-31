@@ -2,12 +2,13 @@
 namespace web.branches
 
 const SHOWN_COMMITS: u64 = 100
+const SHOWN_BRANCHES: u64 = 2000
 
 pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let repo = g.repo(name)?
     let main = repo.main()?
-    let web.git.Listed { list: all, cut } = repo.branches(main)?
-    let results = repo.results(all, web.now())?
+    let web.git.Listed { list: all, cut } = repo.branches(main, web.now())?
+    let web.git.Listed { list: results, cut: fewer } = repo.results(web.now())?
     let workers = [web.gitd.Worker { ..w.clone() } for w in g.workers() if w.repo == name]
     let h = web.html.Html.new()
 
@@ -57,6 +58,7 @@ pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Proces
         h.raw("<p class=\"dim\">Another keeper or remote has its own version of these branches.</p>")
         rows(mut h, name, conflicts, results, workers)
     }
+    web.page.incomplete(mut h, fewer)
     if cut { h.raw("<p class=\"note\">There are more branches than fit here.</p>") }
     if !unknown.is_empty() {
         web.page.heading(mut h, "Branches", unknown.len())
@@ -73,7 +75,7 @@ pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Proces
         rows(mut h, name, landed, results, workers)
         h.raw("</details>")
     }
-    let web.git.Listed { list: tags, cut: more_tags } = repo.tags()?
+    let web.git.Listed { list: tags, cut: more_tags } = repo.tags(web.now())?
     if !tags.is_empty() {
         h.raw("<h2>Tags <span class=\"n\">${if more_tags { "the latest ${tags.len()}" } else { "${tags.len()}" }}</span></h2><details class=\"plain\" id=\"tags\"><summary>Show</summary><div class=\"panel\"><table class=\"list\">")
         for t in tags {
@@ -98,7 +100,12 @@ fn distance(mut h: web.html.Html, ahead: u64, behind: u64) {
 
 fn rows(mut h: web.html.Html, name: str, branches: Vec<web.git.Branch>, results: Vec<web.git.Result>, workers: Vec<web.gitd.Worker>) {
     h.raw("<div class=\"panel\"><table class=\"list\">")
-    for b in branches {
+    for i in 0..branches.len() {
+        if i >= SHOWN_BRANCHES {
+            h.raw("<tr><td class=\"dim\" colspan=\"5\">and ${branches.len() - i} more</td></tr>")
+            break
+        }
+        let b = web.git.Branch { ..branches[i].clone() }
         h.raw("<tr><td class=\"name\">")
         h.link(web.url.branch(name, b.name), b.name)
         h.raw("</td><td class=\"subject\">")
@@ -119,19 +126,21 @@ fn rows(mut h: web.html.Html, name: str, branches: Vec<web.git.Branch>, results:
 pub fn one(g: web.gitd.Gitd, name: str, branch: str) -> web.page.Page needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let repo = g.repo(name)?
     let main = repo.main()?
-    let id = repo.commit(branch)?
+    let id = repo.branch_id(branch)?
+    // Elsewhere an id is the commit of that id, also when a branch has it for a name.
+    let ref = if web.git.valid_id(branch) { id } else { branch.clone() }
     let h = web.html.Html.new()
     h.el("h1", "", branch)
-    let base = repo.commit(main) catch {
+    let base = repo.branch_id(main) catch {
         web.Error.Missing { .. } => "",
         e => fail e,
     }
     if base.is_empty() || base == id && branch == main {
         web.page.commit_rows(mut h, name, repo.log(id, "", 0, SHOWN_COMMITS)?, [])
-        return web.page.Page { title: "$branch · $name", repo: name.clone(), ref: branch.clone(), tab: "branches", live: true, body: h }
+        return web.page.Page { title: "$branch · $name", repo: name.clone(), ref: ref.clone(), tab: "branches", live: true, body: h }
     }
     let ahead = repo.count(id, base)?
-    let results = repo.results(repo.branches("")?.list, web.now())?
+    let web.git.Listed { list: results, cut: fewer } = repo.results(web.now())?
     h.raw("<p>")
     for w in g.workers() { if w.repo == name && w.branch == branch { web.page.state(mut h, w.state) } }
     web.page.checks(mut h, results, id)
@@ -143,12 +152,13 @@ pub fn one(g: web.gitd.Gitd, name: str, branch: str) -> web.page.Page needs { st
         if !w.task.is_empty() { h.el("p", "", w.task) }
         if !w.note.is_empty() { h.el("p", "note", w.note) }
     }
+    web.page.incomplete(mut h, fewer)
     if repo.unfinished(branch, id)? is .Some(saved) {
         h.raw("<p>")
         h.link(web.url.commit(name, saved), "Unfinished work")
         h.raw(" of its agent is saved too.</p>")
     }
-    if ahead == 0 { return web.page.Page { title: "$branch · $name", repo: name.clone(), ref: branch.clone(), tab: "branches", live: true, body: h } }
+    if ahead == 0 { return web.page.Page { title: "$branch · $name", repo: name.clone(), ref: ref.clone(), tab: "branches", live: true, body: h } }
 
     if !branch.starts_with("conflict/") && !branch.starts_with("-") {
         h.raw("<details class=\"plain\" id=\"land\"><summary>Land it</summary><div class=\"panel\"><pre class=\"cmd\">")
@@ -159,10 +169,10 @@ pub fn one(g: web.gitd.Gitd, name: str, branch: str) -> web.page.Page needs { st
     web.page.commit_rows(mut h, name, repo.log("$base..$id", "", 0, SHOWN_COMMITS)?, results)
     if ahead > SHOWN_COMMITS {
         h.raw("<p>")
-        h.link(web.url.at(name, "log", branch, ""), "The whole history")
+        h.link(web.url.at(name, "log", ref, ""), "The whole history")
         h.raw("</p>")
     }
     if repo.merge_base(base, id)? is .Some(from) { web.diff.show(mut h, repo, from, id)? }
     else { h.raw("<p class=\"note\">It shares no history with the default branch, so there is nothing to compare.</p>") }
-    web.page.Page { title: "$branch · $name", repo: name.clone(), ref: branch.clone(), tab: "branches", live: true, body: h }
+    web.page.Page { title: "$branch · $name", repo: name.clone(), ref: ref.clone(), tab: "branches", live: true, body: h }
 }

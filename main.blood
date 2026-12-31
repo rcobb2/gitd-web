@@ -54,6 +54,8 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(USAGE) ?? ()
             return 0
         }
+        // How `web.files.markdown` calls itself.
+        if args.len() == 1 && args[0] == "--markdown" { return try { web.files.convert()?; 0 } catch { _ => 1 } }
         let .Some(site) = options(args) else {
             std.sys.Stdio.eprintln(USAGE.trim())
             return 2

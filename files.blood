@@ -3,7 +3,9 @@ namespace web.files
 
 const TEXT_BYTES: u64 = 2_000_000
 const README_BYTES: u64 = 200_000
-const MARKDOWN_GROWTH: u64 = 4_000_000
+const MARKDOWN_BYTES: u64 = 2_000_000
+const MARKDOWN_KB: u64 = 500_000
+const MARKDOWN_SECONDS: u64 = 5
 const LINES: u64 = 20_000
 const LINE_BYTES: u64 = 4000
 const RAW_BYTES: u64 = 30_000_000
@@ -85,39 +87,42 @@ fn directory(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: 
     h.raw("</table></div>")
     if found.cut { h.raw("<p class=\"note\">There are more files than fit here.</p>") }
     if readme.is_empty() { return }
-    if repo.file(id, "$front$readme", README_BYTES)? is .Some(b) {
-        if b.size > README_BYTES { return }
-        let .Some(shown) = markdown(std.text.from_utf8_lossy(b.bytes.view_of())) else { return }
+    let whole = "$front$readme"
+    let .Some(b) = repo.file(id, whole, README_BYTES)? else { return }
+    let shown: Option<str> = if b.size <= README_BYTES { markdown(repo, id, whole)? } else { .None }
+    if shown is .Some(page) {
         h.raw("<div class=\"panel file md\">")
-        h.raw(shown)
+        h.raw(page)
         h.raw("</div>")
+    } else {
+        h.raw("<p class=\"dim\">")
+        h.link(web.url.at(repo.name, "files", ref, whole), readme)
+        h.raw(" is too large to show here.</p>")
     }
 }
 
-/// The `md` package escapes HTML in the text and drops links that are not web, mail or relative ones.
-/// `.None` for one that would grow too large: every use of a link repeats its whole address and title.
-fn markdown(text: str) -> Option<str> {
-    let uses: u64 = 0
-    let b: [u8] = text
-    for c in b { if c == '[' { uses += 1 } }
-    let longest: u64 = 0
-    let size: u64 = 0
-    let defines = false
-    for line in text.split("\n") {
-        if line.trim().is_empty() { size = 0; defines = false; continue }
-        size += line.len() + 1
-        if line.contains("]:") { defines = true }
-        if defines { longest = std.num.max<u64>(longest, size) }
-    }
-    if uses * longest > MARKDOWN_GROWTH { return .None }
-    .Some(md.to_html_with(web.html.visible(text), md.Options.gfm()))
+/// Markdown can say in a few bytes what takes gigabytes to write out: each use of a link repeats all of its
+/// title. So another process turns it into HTML, which may only take so much memory, time and output.
+/// `.None` when that was not enough.
+fn markdown(repo: web.git.Repo, id: str, path: str) -> Option<str> needs { std.sys.Process } fails { web.Error } {
+    let script = "me=/proc/$$PPID/exe; \"$$@\" | { ulimit -v $MARKDOWN_KB && ulimit -t $MARKDOWN_SECONDS && exec \"$$me\" --markdown; }"
+    let got = web.git.run("sh", ["-c", script, "sh", "git", "--git-dir=${repo.dir}", "cat-file", "blob", "$id:$path"], repo.env, MARKDOWN_BYTES)?
+    if got.code != 0 || got.cut { return .None }
+    .Some(got.text())
 }
 
-test "a README stays about as large as it is" {
-    let links = "[a]: /x \"${"y".repeat(3000)}\"\n\n${"[a] ".repeat(3000)}"
-    assert markdown(links) is .None
-    assert markdown("# Hi\n\n[a]: /x\n\n[a] and [a]") is .Some(_)
-    assert (markdown("`x\u{202E}y`") ?? "").contains("[U+202E]")
+/// The other process. The `md` package escapes HTML in the text and drops links that are not web, mail or
+/// relative ones.
+pub fn convert() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.sys.Stdio.read_all_bytes(README_BYTES + 1)?
+    std.sys.Stdio.write_out(to_html(std.text.from_utf8_lossy(text.view_of())))?
+}
+
+fn to_html(text: str) -> str { md.to_html_with(web.html.visible(text), md.Options.gfm()) }
+
+test "Markdown hides nothing" {
+    assert to_html("`x\u{202E}y`").contains("[U+202E]")
+    assert !to_html("<script>x</script> [a](javascript:x)").contains("<script") && !to_html("[a](javascript:x)").contains("href=\"javascript")
 }
 
 pub fn size(n: u64) -> str {
@@ -154,7 +159,7 @@ fn file(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: str) 
         return
     }
     let text = std.text.from_utf8_lossy(b.bytes.view_of())
-    let page: Option<str> = if extension(path) == "md" && b.size <= README_BYTES { markdown(text) } else { .None }
+    let page: Option<str> = if extension(path) == "md" && b.size <= README_BYTES { markdown(repo, id, path)? } else { .None }
     if page is .Some(shown) {
         h.raw("<div class=\"panel md\">")
         h.raw(shown)
@@ -222,7 +227,11 @@ pub fn log(g: web.gitd.Gitd, name: str, asked: str, path: str, skip: u64) -> web
     let list = repo.log(id, path, skip, PER_PAGE + 1)?
     let more = list.len() > PER_PAGE
     if more { list.truncate(PER_PAGE) }
-    if list.is_empty() { h.raw("<p>No commits here.</p>") } else { web.page.commit_rows(mut h, name, list, repo.results(repo.branches("")?.list, web.now())?) }
+    if list.is_empty() { h.raw("<p>No commits here.</p>") } else { 
+        let web.git.Listed { list: results, cut } = repo.results(web.now())?
+        web.page.incomplete(mut h, cut)
+        web.page.commit_rows(mut h, name, list, results)
+    }
     let here = web.url.at(name, "log", ref, path)
     h.raw("<p class=\"pages\">")
     if skip > 0 { h.link(if skip <= PER_PAGE { here } else { "$here?skip=${skip - PER_PAGE}" }, "Newer") }

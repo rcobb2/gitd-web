@@ -101,6 +101,15 @@ pub fn Repo.commit(r: Repo, name: str) -> str needs { std.sys.Process } fails { 
     fail web.Error.Missing { what: "There is no branch, tag or commit “$name” here." }
 }
 
+/// The full id of the last commit of a branch.
+pub fn Repo.branch_id(r: Repo, name: str) -> str needs { std.sys.Process } fails { web.Error } {
+    if valid_ref(name) {
+        let got = r.git(["rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/$name^{commit}"], SHORT)?
+        if got.code == 0 { return got.text().trim() }
+    }
+    fail web.Error.Missing { what: "There is no branch “$name” here." }
+}
+
 /// The branch a clone checks out. It may not exist yet.
 pub fn Repo.main(r: Repo) -> str needs { std.sys.Process } fails { web.Error } {
     let head = r.git(["symbolic-ref", "--quiet", "HEAD"], SHORT)?.text().trim()
@@ -116,44 +125,122 @@ pub struct Branch {
 /// `cut`: there are more than these.
 pub struct Listed<T> { pub list: Vec<T>, pub cut: bool }
 
-/// The seconds in `Name <email> 1700000000 +0100`. Asked for as a date, one that is out of range ends git.
+/// The seconds in `Name <email> 1700000000 +0100`.
 fn stamp(person: str) -> i64 {
     let words = person.split(" ")
     if words.len() < 2 { 0 } else { std.num.clamp(std.num.parse_i64(words[words.len() - 2]) ?? 0, 0, 253_402_300_799) }
 }
 
-/// Every branch, the last changed first. With `main` also how far each is from it, which takes git longer.
-pub fn Repo.branches(r: Repo, main: str) -> Listed<Branch> needs { std.sys.Process } fails { web.Error } {
-    let place = "%(refname)%00%(objectname)%00%(committer)"
-    let words = "%00%(authorname)%00%(contents:subject)"
-    let got = r.git(["for-each-ref", "--format=$place$words%00${if main.is_empty() { "" } else { "%(ahead-behind:refs/heads/$main)" }}", "refs/heads"], LIST_BYTES)?
-    if !got.ok() && !main.is_empty() {
-        // Before the first push to it there is no such branch to compare with.
-        return r.branches("")?
+/// Who, when and what of a commit or tag.
+struct Facts { time: i64, author: str, subject: str }
+
+const SUBJECT_BYTES: u64 = 300
+/// Of the subjects in a list: larger objects are not read for one.
+const OBJECT_BYTES: u64 = 20_000
+const BATCH_BYTES: u64 = 8_000_000
+const BATCH_IDS: u64 = 5000
+
+/// Reads the text of an object as it was pushed. git's own reading of it ends at the first that is malformed.
+fn facts(object: str) -> Facts {
+    let f = Facts { time: 0, author: "", subject: "" }
+    let lines = object.split("\n")
+    let at: u64 = 0
+    while at < lines.len() && !lines[at].is_empty() {
+        let line = lines[at].clone()
+        at += 1
+        if line.starts_with("author ") && f.author.is_empty() { f.author = web.words.cut(line[7..line.len()].clone().split(" <")[0].clone(), 100) }
+        if (line.starts_with("committer ") || line.starts_with("tagger ")) && f.time == 0 { f.time = stamp(line) }
     }
-    // A message can be of any size. Do not let one hide the other branches.
-    if got.cut { got = r.git(["for-each-ref", "--format=$place%00%00%00", "refs/heads"], LIST_BYTES)? }
-    if !got.ok() { fail web.Error.Broken { what: "git cannot list the branches of ${r.name}" } }
+    while at < lines.len() && lines[at].trim().is_empty() { at += 1 }
+    while at < lines.len() && !lines[at].trim().is_empty() && f.subject.len() <= SUBJECT_BYTES {
+        if !f.subject.is_empty() { f.subject.push(" ") }
+        f.subject.push(lines[at].trim())
+        at += 1
+    }
+    f.subject = web.words.cut(f.subject, SUBJECT_BYTES)
+    f
+}
+
+test "what a list shows of a commit" {
+    let f = facts("tree 1\nauthor A B <a@b> 5 +0100\ncommitter C <c@d> 1700000000 +0100\ngpgsig x\n author no <> 1 +0\n\n\nOne\ntwo\n\nbody\n")
+    assert f.author == "A B" && f.time == 1_700_000_000 && f.subject == "One two"
+    assert facts("object 1\ntagger C <c@d> 7 +0100\n\nv1").time == 7
+    assert stamp("X <> -5 +9999") == 0 && stamp("X <> 99999999999999999999 +0000") == 0 && stamp("") == 0
+    assert stamp("X <> 9223372036854775807 +0000") == 253_402_300_799
+    for odd in ["", "\n", "tree", "author ", "author", "committer \n\n"] { assert facts(odd).time == 0 }
+}
+
+/// The facts of each of these objects, in their order. One that is large, missing or malformed only lacks its own.
+fn Repo.read_facts(r: Repo, ids: Vec<str>, sizes: Vec<u64>) -> Vec<Facts> needs { std.sys.Process } fails { web.Error } {
+    let out: Vec<Facts> = []
+    for size in sizes { out.push(Facts { time: 0, author: "", subject: if size > OBJECT_BYTES { "(too large to show here)" } else { "" } }) }
+    let next: u64 = 0
+    while next < ids.len() {
+        let places: Vec<u64> = []
+        let bytes: u64 = 0
+        let list = ""
+        while next < ids.len() && bytes < BATCH_BYTES && places.len() < BATCH_IDS {
+            if sizes[next] <= OBJECT_BYTES {
+                bytes += sizes[next] + 100
+                places.push(next)
+                list.push(ids[next])
+                list.push("\n")
+            }
+            next += 1
+        }
+        if places.is_empty() { continue }
+        // Ids are all that comes from outside, and they reach the shell as one quoted argument.
+        let words: Vec<str> = ["-c", "list=$$1; shift; printf %s \"$$list\" | exec \"$$@\"", "sh", list, "git", "--git-dir=${r.dir}", "cat-file", "--batch"]
+        let got = run("sh", words, r.env, LIST_BYTES)?
+        let b = got.bytes.view_of()
+        let at: u64 = 0
+        for place in places {
+            // `ID TYPE SIZE`, the object, and a newline.
+            let end = std.bytes.find_byte(b, at, b.len, 10)
+            if end >= b.len { break }
+            let head = std.text.from_utf8_lossy(b[at..end]).split(" ")
+            at = end + 1
+            if head.len() != 3 { continue }
+            let size = std.num.parse_u64(head[2]) ?? 0
+            if size > b.len - at { break }
+            out[place] = facts(std.text.from_utf8_lossy(b[at..at + size]))
+            at = std.num.min<u64>(at + size + 1, b.len)
+        }
+    }
+    out
+}
+
+/// Every branch, the last changed first. With `main` also how far each is from it, which takes git longer.
+pub fn Repo.branches(r: Repo, main: str, now: i64) -> Listed<Branch> needs { std.sys.Process } fails { web.Error } {
+    let got = r.git(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objectsize)%00${if main.is_empty() { "" } else { "%(ahead-behind:refs/heads/$main)" }}", "refs/heads"], LIST_BYTES)?
+    if !got.ok() {
+        // Before the first push to it there is no such branch to compare with.
+        if !main.is_empty() { return r.branches("", now)? }
+        fail web.Error.Broken { what: "git cannot list the branches of ${r.name}" }
+    }
     let out: Vec<Branch> = []
+    let ids: Vec<str> = []
+    let sizes: Vec<u64> = []
     for line in got.text().split("\n") {
         let f = line.split("\u{0}")
-        if f.len() != 6 || !f[0].starts_with("refs/heads/") { continue }
-        let n = f[5].split(" ")
+        if f.len() != 4 || !f[0].starts_with("refs/heads/") { continue }
+        let n = f[3].split(" ")
+        ids.push(f[1].clone())
+        sizes.push(std.num.parse_u64(f[2]) ?? 0)
         out.push(Branch {
-            name: f[0][11..f[0].len()].clone(), id: f[1].clone(), time: stamp(f[2]), author: f[3].clone(), subject: f[4].clone(),
+            name: f[0][11..f[0].len()].clone(), id: f[1].clone(), time: 0, author: "", subject: "",
             ahead: std.num.parse_u64(n[0]) ?? 0, behind: if n.len() == 2 { std.num.parse_u64(n[1]) ?? 0 } else { 0 }, known: n.len() == 2,
         })
     }
+    let read = r.read_facts(ids, sizes)?
+    for i in 0..out.len() {
+        // A date in the future would put a branch first for ever.
+        out[i].time = if read[i].time > now + 86_400 { 0 } else { read[i].time }
+        out[i].author = read[i].author.clone()
+        out[i].subject = read[i].subject.clone()
+    }
     out.sort_by({ (a: Branch, b: Branch) -> std.Ordering => b.time.cmp(a.time) })
     Listed { list: out, cut: got.cut }
-}
-
-test "the time in a commit" {
-    assert stamp("A B <a@b> 1700000000 +0100") == 1_700_000_000
-    assert stamp("X <> -5 +9999") == 0
-    assert stamp("X <> 99999999999999999999 +0000") == 0
-    assert stamp("X <> 9223372036854775807 +0000") == 253_402_300_799
-    assert stamp("") == 0
 }
 
 pub struct Tag { pub name: str, pub time: i64, pub subject: str }
@@ -161,13 +248,22 @@ pub struct Tag { pub name: str, pub time: i64, pub subject: str }
 const SHOWN_TAGS: u64 = 200
 
 /// The latest tags.
-pub fn Repo.tags(r: Repo) -> Listed<Tag> needs { std.sys.Process } fails { web.Error } {
-    let got = r.git(["for-each-ref", "--format=%(refname)%00%(creator)%00%(contents:subject)", "refs/tags"], LIST_BYTES)?
-    if got.cut { got = r.git(["for-each-ref", "--format=%(refname)%00%(creator)%00", "refs/tags"], LIST_BYTES)? }
+pub fn Repo.tags(r: Repo, now: i64) -> Listed<Tag> needs { std.sys.Process } fails { web.Error } {
+    let got = r.git(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objectsize)", "refs/tags"], LIST_BYTES)?
     let out: Vec<Tag> = []
+    let ids: Vec<str> = []
+    let sizes: Vec<u64> = []
     for line in got.text().split("\n") {
         let f = line.split("\u{0}")
-        if f.len() == 3 && f[0].starts_with("refs/tags/") { out.push(Tag { name: f[0][10..f[0].len()].clone(), time: stamp(f[1]), subject: f[2].clone() }) }
+        if f.len() != 3 || !f[0].starts_with("refs/tags/") { continue }
+        ids.push(f[1].clone())
+        sizes.push(std.num.parse_u64(f[2]) ?? 0)
+        out.push(Tag { name: f[0][10..f[0].len()].clone(), time: 0, subject: "" })
+    }
+    let read = r.read_facts(ids, sizes)?
+    for i in 0..out.len() {
+        out[i].time = if read[i].time > now + 86_400 { 0 } else { read[i].time }
+        out[i].subject = read[i].subject.clone()
     }
     out.sort_by({ (a: Tag, b: Tag) -> std.Ordering => b.time.cmp(a.time) })
     let cut = got.cut || out.len() > SHOWN_TAGS
@@ -213,7 +309,10 @@ pub fn Repo.merge_base(r: Repo, a: str, b: str) -> Option<str> needs { std.sys.P
 
 /// The number of commits `a` has and `b` does not.
 pub fn Repo.count(r: Repo, a: str, b: str) -> u64 needs { std.sys.Process } fails { web.Error } {
-    std.num.parse_u64(r.git(["rev-list", "--count", "$b..$a"], 100)?.text().trim()) ?? 0
+    let got = r.git(["rev-list", "--count", "$b..$a"], SHORT)?
+    let n: Option<u64> = try std.num.parse_u64(got.text().trim())
+    if got.code == 0 && n is .Some(count) { return count }
+    fail web.Error.Broken { what: "git cannot count the commits of ${r.name}" }
 }
 
 pub struct Entry { pub name: str, pub kind: str, pub mode: str, pub size: str }
@@ -257,16 +356,35 @@ pub fn Repo.file(r: Repo, commit: str, path: str, limit: u64) -> Option<Blob> ne
 @derive(std.Json)
 pub struct Result { pub commit: str, pub name: str, pub machine: str = "", pub worker: str = "", pub status: str, pub note: str = "", pub time: i64 = 0 }
 
+const OWNERS: u64 = 40
+
 /// The results of all commits, the newest first. gitd keeps them as `<commit>/<name>/<worker>.json` on
 /// the branches `agent/<machine>/_results`.
-pub fn Repo.results(r: Repo, branches: Vec<Branch>, now: i64) -> Vec<Result> needs { std.sys.Process } fails { web.Error } {
-    let words: Vec<str> = ["grep", "-z", "-I", "--no-line-number", "--no-column", "--full-name", "-e", "\"status\""]
-    let known = words.len()
-    for b in branches { if is_results(b.name) { words.push("refs/heads/${b.name}") } }
-    if words.len() == known { return [] }
-    words.push("--")
+pub fn Repo.results(r: Repo, now: i64) -> Listed<Result> needs { std.sys.Process } fails { web.Error } {
+    let named = r.git(["for-each-ref", "--format=%(refname)", "refs/heads/agent/*/_results"], LIST_BYTES)?
+    let owners = [x.clone() for x in named.text().split("\n") if x.ends_with("/_results")]
     let out: Vec<Result> = []
-    for line in r.git(words, LIST_BYTES)?.text().split("\n") {
+    if owners.is_empty() { return Listed { list: out, cut: false } }
+    let cut = false
+    let got = r.results_of(owners, LIST_BYTES)?
+    if got.cut {
+        // One machine's must not push out those of the others.
+        cut = true
+        for i in 0..std.num.min<u64>(owners.len(), OWNERS) { read_results(mut out, r.results_of([owners[i].clone()], LIST_BYTES / 8)?.text(), now) }
+    } else { read_results(mut out, got.text(), now) }
+    out.sort_by({ (a: Result, b: Result) -> std.Ordering => b.time.cmp(a.time) })
+    Listed { list: out, cut }
+}
+
+fn Repo.results_of(r: Repo, owners: Vec<str>, limit: u64) -> Got needs { std.sys.Process } fails { web.Error } {
+    let words: Vec<str> = ["grep", "-z", "-I", "--no-line-number", "--no-column", "--full-name", "-e", "\"status\""]
+    for o in owners { words.push(o.clone()) }
+    words.push("--")
+    r.git(words, limit)?
+}
+
+fn read_results(mut out: Vec<Result>, text: str, now: i64) {
+    for line in text.split("\n") {
         let f = line.split("\u{0}")
         if f.len() != 2 { continue }
         let read: Option<Result> = try std.json.decode<Result>(f[1])
@@ -277,18 +395,25 @@ pub fn Repo.results(r: Repo, branches: Vec<Branch>, now: i64) -> Vec<Result> nee
         let owner = place[0].split("/")
         found.commit = place[1].split("/")[0].clone()
         found.machine = if owner.len() > 3 { owner[3].clone() } else { "" }
+        found.name = web.words.cut(found.name, 60)
+        found.note = web.words.cut(found.note, 300)
         // One from the future would be the last word for ever.
         if found.time > now + 86_400 { found.time = 0 }
         out.push(found.clone())
     }
-    out.sort_by({ (a: Result, b: Result) -> std.Ordering => b.time.cmp(a.time) })
-    out
 }
 
-pub fn is_results(branch: str) -> bool { branch.starts_with("agent/") && branch.ends_with("/_results") }
+/// Branches in which gitd keeps check results and unfinished work, not anybody's to read as a branch:
+/// `agent/<machine>/_results` and `agent/<machine>/<worker>/_saved`.
+pub fn is_internal(branch: str) -> bool {
+    let parts = branch.split("/")
+    parts[0] == "agent" && (parts.len() == 3 && parts[2] == "_results" || parts.len() == 4 && parts[3] == "_saved")
+}
 
-/// Branches in which gitd keeps check results and unfinished work, not anybody's to read as a branch.
-pub fn is_internal(branch: str) -> bool { is_results(branch) || branch.starts_with("agent/") && branch.ends_with("/_saved") }
+test "gitd's own branches" {
+    assert is_internal("agent/m/_results") && is_internal("agent/m/w/_saved")
+    for not in ["agent/x/y/_results", "agent/a/b/c/_saved", "main", "agent", "agent/_saved", ""] { assert !is_internal(not) }
+}
 
 /// The snapshot of the worker of this branch, when it holds more than the branch.
 pub fn Repo.unfinished(r: Repo, branch: str, id: str) -> Option<str> needs { std.sys.Process } fails { web.Error } {

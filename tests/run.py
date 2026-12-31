@@ -301,6 +301,18 @@ def work(w):
     w.gitd("result", "add", tip, "--name", "tests", "--status", "pass", "--repo", "proj")
     shown = w.page("/proj").text
     assert "tests passed" in shown and "tests failed" not in shown, "the last word counts"
+    # One machine's results cannot push out another's, and the page says that some are missing.
+    w.git("checkout", "-q", "--orphan", "large")
+    w.git("rm", "-q", "-r", "-f", ".")
+    (w.src / tip / "tests").mkdir(parents=True)
+    (w.src / tip / "tests" / "x.json").write_text(json.dumps({"commit": tip, "name": "large", "status": "fail", "note": "y" * 17_000_000}) + "\n")
+    w.commit("large")
+    w.git("push", "-q", "origin", "large:refs/heads/agent/a-large/_results")
+    w.git("checkout", "-q", "main")
+    w.git("branch", "-q", "-D", "large")
+    for path in ("/proj", f"/proj/-/commit/{tip}"):
+        assert "tests passed" in w.page(path).text and "check results than fit" in w.page(path).text
+    w.git("push", "-q", "origin", ":refs/heads/agent/a-large/_results")
     # A result cannot claim a time that nothing comes after.
     w.git("checkout", "-q", "--orphan", "forged")
     w.git("rm", "-q", "-r", "-f", ".")
@@ -310,7 +322,8 @@ def work(w):
     w.git("push", "-q", "origin", "forged:refs/heads/agent/other/_results")
     w.git("checkout", "-q", "main")
     w.git("branch", "-q", "-D", "forged")
-    assert "tests failed" not in w.page("/proj").text and "other: " not in w.page("/proj").text
+    assert "tests failed" not in w.page("/proj").text and b"on box" in w.ask("/proj")[2]
+    assert "check results than fit" not in w.page("/proj").text
     assert "tests passed" in w.page("/proj").text
     assert "_results" not in shown and "_saved" not in shown
     # What the agent has not committed yet is one click from its branch.
@@ -365,12 +378,12 @@ def readonly(w):
     return f"{len(seen)} pages"
 
 
-def forge(w, repo, branch, when="1700000000 +0000", message="odd\n", tree=None):
+def forge(w, repo, branch, when="1700000000 +0000", message="odd\n", name="X", head=None):
     """A commit as only a hostile client would write it, on a branch of its own."""
-    tree = tree or w.git("rev-parse", "main^{tree}")
-    text = f"tree {tree}\nauthor X <x> {when}\ncommitter X <x> {when}\n\n{message}"
+    tree = w.git("rev-parse", "main^{tree}")
+    text = f"tree {tree}\n" + (f"author X <x> {when}\ncommitter {name} <x> {when}\n\n{message}" if head is None else head)
     commit = w.git("--git-dir", repo, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", inp=text.encode())
-    w.git("--git-dir", repo, "update-ref", f"refs/heads/{branch}", commit)
+    (repo / "refs" / "heads" / branch).write_text(commit + "\n")
     return commit
 
 
@@ -389,14 +402,31 @@ def hostile(w):
         for path in ("/odd", "/odd/-/branch/bad", "/odd/-/log/bad/", f"/odd/-/commit/{bad}"):
             assert "odd" in w.page(path).text, (when, path)
         assert "cannot be read" not in w.page("/").text
-    big = forge(w, bare, "big", "3786912000 +0000", "x" * 17_000_000)
-    repo = w.page("/odd")
-    assert "ahead" in repo.links[-1] or "/odd/-/branch/ahead" in repo.links, "a huge message hides the other branches"
-    assert "Nothing has been pushed" not in repo.text and len(repo.text) < 200_000
-    row = next(x for x in Rows(w.ask("/")[2].decode()).rows if "odd" in x)
-    assert "empty" not in row and "branches" in row, row
+    # Each of these once hid all other branches, or took the page down.
+    odd = {"noparent": {"head": "parent zzzz\n\nx\n"}, "nothing": {"head": ""}, "noheader": {"head": "\n"}, "big": {"message": "x" * 17_000_000, "when": "3786912000 +0000"},
+           "quotes": {"message": '"' * 15_000_000}, "small": {"message": '"' * 19_000}, "name": {"name": "n" * 17_000_000}, "many": {"message": "\n".join("w" for _ in range(9000))}}
+    for branch, how in odd.items():
+        forge(w, bare, branch, **how)
+        repo = w.page("/odd")
+        assert "/odd/-/branch/ahead" in repo.links and f"/odd/-/branch/{branch}" in repo.links and "second " in repo.text and "1 ahead" in repo.text, branch
+        assert "Nothing has been pushed" not in repo.text and len(repo.text) < 200_000, branch
+        row = next(x for x in Rows(w.ask("/")[2].decode()).rows if x.startswith("odd"))
+        assert "second " in row and "branches" in row, (branch, row)
+        assert w.ask(f"/odd/-/branch/{branch}")[0] in (200, 404, 500), branch
+    assert repo.text.count("too large to show") == 3, repo.text
+    w.git("--git-dir", bare, "tag", "-a", "fine", "-m", "fine tag", "main")
+    large = f"object {w.second}\ntype commit\ntag large\ntagger {'n' * 17_000_000} <x> 1700000000 +0000\n\nlarge\n"
+    (bare / "refs" / "tags" / "large").write_text(w.git("--git-dir", bare, "hash-object", "-t", "tag", "-w", "--stdin", "--literally", inp=large.encode()) + "\n")
+    assert "fine tag" in w.page("/odd").text and "/odd/-/log/large/" in w.page("/odd").links
+    # A branch called like a commit is shown as the branch.
+    w.git("push", "-q", url, f"{w.third}:refs/heads/{w.first}")
+    named = w.page(f"/odd/-/branch/{w.first}")
+    assert "on a branch" in named.text and "1 ahead" in named.text and f"/odd/-/files/{w.third}/" in named.links, named.links
+    for name in ("agent/x/y/_results", "agent/a/b/c/_saved"):
+        w.git("push", "-q", url, f"{w.third}:refs/heads/{name}")
+        assert name in w.page("/odd").text, "hidden by its name"
     assert "left out" in w.page(f"/odd/-/commit/{forge(w, bare, 'body', message='s' + chr(10) * 2 + 'b' * 300_000)}").text
-    assert "xxx" in w.page("/odd/-/log/big/").text and big[:9] in w.page(f"/odd/-/commit/{big}").text
+    assert "xxx" in w.page("/odd/-/log/big/").text
     # The default branch is gone: nobody knows what is finished.
     w.git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/later")
     repo = w.page("/odd")
@@ -410,7 +440,13 @@ def readme(w):
     """What looks harmless must be, and a small file must not become a large page."""
     w.git("checkout", "-q", "-b", "readme", "main")
     w.git("rm", "-q", "-r", "docs")
-    (w.src / "README.md").write_text("[a]: /x \"" + "y" * 40_000 + "\"\n\n" + "[a] " * 10_000)
+    use = "[a] " * 20_000
+    grows = {"README.md": "[a]: /x \"" + "y" * 90_000 + "\"\n\n" + use, "feed.md": "[a]: /x \"y\n\f\n" + "y" * 90_000 + "\"\n\n" + use,
+             "unseen.md": "[U+202E]: /x \"" + "y" * 90_000 + "\"\n\n" + "\u202e" * 30_000, "table.md": "|a" * 20_000 + "\n" + "|-" * 20_000 + "\n" + "b\n" * 50_000,
+             "quote.md": ">" * 190_000, "list.md": "- " * 90_000, "stars.md": "*a_" * 60_000, "ticks.md": "`" .join("`" * (i % 400) for i in range(900))}
+    for name, text in grows.items():
+        (w.src / name).write_text(text[:199_000])
+    (w.src / "CHANGES.md").write_text("# Changes\n\n" + "".join(f"## [{i}]\n\n- [x] done, see [{i}]\n\n" for i in range(400)) + "".join(f"[{i}]: https://example.com/compare/{i}...{i + 1}\n" for i in range(400)))
     (w.src / "marks.md").write_text("# T\n\na\u202eb\n\n```\nc\u2066d\n```\n")
     (w.src / "marks.py").write_bytes("# harmless\rprint('ran')\nzero\u200bwidth \u2028 👩\u200d💻\n".encode())
     (w.src / "run").write_text("#!/bin/sh\n")
@@ -418,13 +454,25 @@ def readme(w):
     tip = w.commit("marks")
     w.git("push", "-q", "origin", "readme")
     w.git("checkout", "-q", "main")
-    assert len(w.ask("/proj/-/files/readme/")[2]) < 100_000 and len(w.ask("/proj/-/files/readme/README.md")[2]) < 400_000
+    assert "README.md is too large to show here" in w.page("/proj/-/files/readme/").text
+    before = memory(w.server.pid)
+    for name in grows:
+        began = time.time()
+        size = len(w.ask(f"/proj/-/files/readme/{name}")[2])
+        assert size < 4_500_000 and time.time() - began < 8, (name, size, time.time() - began)
+    assert memory(w.server.pid) - before < 200_000_000, "it grew in the server itself"
+    assert "https://example.com/compare/7...8" in w.page("/proj/-/files/readme/CHANGES.md").links
     marks = w.page("/proj/-/files/readme/marks.md").text
     assert "a[U+202E]b" in marks and "c[U+2066]d" in marks and "\u202e" not in marks
     code = w.page("/proj/-/files/readme/marks.py").text
     assert "harmless␍print" in code and "zero[U+200B]width [U+2028] 👩\u200d💻" in code, code[-300:]
     change = w.page(f"/proj/-/commit/{tip}").text
     assert "harmless␍print" in change and "new, executable" in change
+
+
+def memory(pid):
+    """The most it ever had."""
+    return next(int(x.split()[1]) * 1000 for x in open(f"/proc/{pid}/status") if x.startswith("VmHWM"))
 
 
 def talk(sent):

@@ -65,10 +65,16 @@ pub fn heading(mut h: web.html.Html, title: str, count: u64) {
 }
 
 /// The last word of each check about this commit. `results` has the newest first.
+/// Says so when `cut`.
+pub fn incomplete(mut h: web.html.Html, cut: bool) { if cut { h.raw("<p class=\"note\">There are more check results than fit here, so some are missing.</p>") } }
+
+const SHOWN_CHECKS: u64 = 20
+
 pub fn checks(mut h: web.html.Html, results: Vec<web.git.Result>, commit: str) {
     let seen: Set<str> = Set.new()
     for r in results {
         if r.commit != commit || !seen.insert(r.name.clone()) { continue }
+        if seen.len() > SHOWN_CHECKS { h.el("span", "pill dim", "and more"); break }
         let good = r.status == "pass"
         h.raw("<span class=\"pill ${if good { "good" } else { "bad" }}\" title=\"${web.html.esc(if r.note.is_empty() { "on ${r.machine}" } else { "on ${r.machine}: ${r.note}" })}\">")
         h.text(if good { "${r.name} passed" } else { "${r.name} failed" })

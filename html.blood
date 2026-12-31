@@ -28,22 +28,64 @@ pub fn Html.link(mut h: Html, href: str, text: str) {
     h.raw("</a>")
 }
 
+/// The character at `at` and its bytes. The text is UTF-8.
+priv fn point_at(b: [u8], at: u64) -> (u64, u64) {
+    let c = b[at].to_u64()
+    let width: u64 = if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    if width == 1 || at + width > b.len { return (c, 1) }
+    let point = c & (0x7f >> width)
+    for i in 1..width { point = (point << 6) | (b[at + i] & 63).to_u64() }
+    (point, width)
+}
+
+/// The character that ends before `at`, 0 at the start.
+priv fn point_before(b: [u8], at: u64) -> (u64, u64) {
+    let from = at
+    while from > 0 {
+        from -= 1
+        if b[from] < 0x80 || b[from] >= 0xc0 { return point_at(b, from) }
+    }
+    (0, 0)
+}
+
+/// What Unicode says a program may leave out (`Default_Ignorable_Code_Point`), control characters above ASCII,
+/// and the line ends that few editors know.
+priv fn unseen(p: u64) -> bool {
+    if p < 0x80 { return false }
+    if p < 0x3000 {
+        return p < 0xa0 || p == 0xad || p == 0x34f || p == 0x61c || p == 0x115f || p == 0x1160 || p == 0x17b4 || p == 0x17b5 || (p >= 0x180b && p <= 0x180f)
+            || (p >= 0x200b && p <= 0x200f) || (p >= 0x2028 && p <= 0x202e) || (p >= 0x2060 && p <= 0x206f)
+    }
+    p == 0x3164 || (p >= 0xfe00 && p <= 0xfe0f) || p == 0xfeff || p == 0xffa0 || (p >= 0xfff0 && p <= 0xfff8) || (p >= 0x1bca0 && p <= 0x1bca3)
+        || (p >= 0x1d173 && p <= 0x1d17a) || (p >= 0xe0000 && p <= 0xe0fff)
+}
+
+/// Whether an unseen character is where writing needs it: in some scripts, in emoji and in flags.
+priv fn belongs(b: [u8], at: u64, p: u64) -> bool {
+    let (before, width) = point_before(b, at)
+    // Joins what is around it, or chooses the look of the one before.
+    if p == 0x200c || p == 0x200d { return before >= 0x300 && (!unseen(before) || before == 0xfe0f) }
+    if p == 0xfe0e || p == 0xfe0f { return (before >= 0xa0 && !unseen(before)) || before == '#' || before == '*' || (before >= '0' && before <= '9') }
+    if (p >= 0xfe00 && p <= 0xfe0f) || (p >= 0xe0100 && p <= 0xe01ef) { return before >= 0x300 && !unseen(before) }
+    // The flags of England, Scotland and Wales are a black flag and up to six letters.
+    if p >= 0xe0020 && p <= 0xe007f {
+        let from = at
+        for _ in 0..7 {
+            let (tag, bytes) = point_before(b, from)
+            if tag == 0x1f3f4 { return true }
+            if tag < 0xe0020 || tag > 0xe007f || bytes > from { return false }
+            from -= bytes
+        }
+    }
+    false
+}
+
 /// Characters that cannot be seen, or that reorder what a reader sees, so that code does not read as what it
 /// does. Gives the code point and its bytes, or 0 for any other character.
 priv fn hidden(b: [u8], at: u64) -> (u64, u64) {
-    let c = b[at]
-    if c < 0xd8 { return (0, 0) }
-    let left = b.len - at
-    if c == 0xd8 { return if left > 1 && b[at + 1] == 0x9c { (0x61c, 2) } else { (0, 0) } }
-    if left > 2 && c >= 0xe0 && c < 0xf0 {
-        let point = ((c & 15).to_u64() << 12) | ((b[at + 1] & 63).to_u64() << 6) | (b[at + 2] & 63).to_u64()
-        // Joiners belong to some scripts and to emoji, where another character than ASCII comes before them.
-        if point == 0x200c || point == 0x200d { return if at == 0 || b[at - 1] < 0x80 { (point, 3) } else { (0, 0) } }
-        let odd = point == 0x200b || point == 0x200e || point == 0x200f || (point >= 0x2028 && point <= 0x202e) || (point >= 0x2060 && point <= 0x206f) || point == 0xfeff
-        return if odd { (point, 3) } else { (0, 0) }
-    }
-    if left > 3 && c == 0xf3 && b[at + 1] == 0xa0 { return (0xe0000 | ((b[at + 2] & 63).to_u64() << 6) | (b[at + 3] & 63).to_u64(), 4) }
-    (0, 0)
+    if b[at] < 0xc2 { return (0, 0) }
+    let (point, width) = point_at(b, at)
+    if unseen(point) && !belongs(b, at, point) { (point, width) } else { (0, 0) }
 }
 
 priv fn mark(point: u64) -> str {
@@ -78,7 +120,7 @@ priv fn escape(mut out: std.bytes.Bytes, text: str) {
                 '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", 39 => "&#39;",
                 9 | 10 => "",
                 13 => "␍",
-                _ => if c < 32 || c == 127 { "\u{FFFD}" } else if c < 0xd8 { "" } else {
+                _ => if c < 32 || c == 127 { "\u{FFFD}" } else {
                     let (point, bytes) = hidden(b, at)
                     if bytes == 0 { "" } else { width = bytes; mark(point) }
                 },
@@ -108,6 +150,10 @@ test "text cannot become markup" {
     assert esc("# harmless\rrun()") == "# harmless␍run()"
     assert esc("a\u{200B}b\u{200D}c\u{2028}\u{FEFF}") == "a[U+200B]b[U+200D]c[U+2028][U+FEFF]"
     assert esc("\u{E0041}\u{61C}") == "[U+E0041][U+061C]"
+    assert esc("a\u{3164}\u{FFA0}\u{115F}\u{1160}\u{AD}\u{34F}\u{180E}\u{85}") == "a[U+3164][U+FFA0][U+115F][U+1160][U+00AD][U+034F][U+180E][U+0085]"
+    // Whole messages have been hidden in rows of these.
+    assert esc("x\u{FE00}\u{E0101}") == "x[U+FE00][U+E0101]" && esc("❤\u{FE0F}\u{FE01}") == "❤\u{FE0F}[U+FE01]"
+    for fine in ["❤\u{FE0F}\u{200D}🔥", "1\u{FE0F}\u{20E3}", "葛\u{E0100}", "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", "می\u{200C}خواهم", "ÿ ž"] { assert esc(fine) == fine }
     assert esc("👩\u{200D}💻 “ok” 漢 é") == "👩\u{200D}💻 “ok” 漢 é"
     assert visible("<a\u{202E}>é") == "<a[U+202E]>é"
     assert esc("") == ""

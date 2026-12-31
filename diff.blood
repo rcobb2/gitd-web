@@ -64,11 +64,11 @@ pub fn files(patch: str, room: u64) -> Vec<File> {
     out
 }
 
-/// Whether some of the changed lines end the Windows way and others do not.
+/// Whether some lines end the Windows way and others next to them do not.
 fn mixed(lines: Vec<str>) -> bool {
     let (with, without) = (false, false)
     for line in lines {
-        if !line.starts_with("+") && !line.starts_with("-") { continue }
+        if line.starts_with("@") || line.starts_with("\\") { continue }
         if line.ends_with("\r") { with = true } else { without = true }
     }
     with && without
@@ -191,11 +191,13 @@ pub fn commit(g: web.gitd.Gitd, name: str, asked: str) -> web.page.Page needs { 
     let h = web.html.Html.new()
     h.el("h1", "", if c.subject.is_empty() { "(no message)" } else { c.subject })
     h.raw("<p>")
-    web.page.checks(mut h, repo.results(repo.branches("")?.list, web.now())?, id)
+    let web.git.Listed { list: results, cut: fewer } = repo.results(web.now())?
+    web.page.checks(mut h, results, id)
     h.text(c.author)
     h.raw(" · <span class=\"dim\">")
     h.time(c.time)
     h.raw("</span> · <code>$id</code></p>")
+    web.page.incomplete(mut h, fewer)
     let body = repo.message(id)?
     if !body.is_empty() {
         h.raw("<div class=\"panel\"><pre class=\"message\">")
@@ -204,6 +206,7 @@ pub fn commit(g: web.gitd.Gitd, name: str, asked: str) -> web.page.Page needs { 
     }
     h.raw("<p class=\"dim\">")
     for i in 0..c.parents.len() {
+        if i == 20 { h.raw(" and ${c.parents.len() - i} more"); break }
         h.raw(if i == 0 { "Parent " } else { " and " })
         h.raw("<code>")
         h.link(web.url.commit(name, c.parents[i]), web.page.short(c.parents[i]))
@@ -228,5 +231,5 @@ test "a patch is split into its files" {
     assert files("diff --git \"a/q\\\"\" \"b/q\\\"\"\nnew file mode 100755\n", 9)[0].name == "q\""
     let short = files(patch, 3)
     assert short[0].cut && short[0].lines.len() == 3 && short[0].added == 2
-    assert !mixed(["-a\r", "+b\r", " c"]) && mixed(["-a", "+a\r"])
+    assert !mixed(["@@ x", "-a\r", "+b\r", " c\r"]) && mixed([" c", "+b\r"]) && mixed(["-a", "+a\r"])
 }
