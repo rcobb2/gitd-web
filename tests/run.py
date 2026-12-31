@@ -473,8 +473,8 @@ def readme(w):
     tip = w.commit("marks")
     w.git("push", "-q", "origin", "readme")
     w.git("checkout", "-q", "main")
-    assert "README.md is too large to show here" in w.page("/proj/-/files/readme/").text
     before = memory(w.server.pid)
+    assert "README.md is too large to show here" in w.page("/proj/-/files/readme/").text
     for name in grows:
         began = time.time()
         size = len(w.ask(f"/proj/-/files/readme/{name}")[2])
