@@ -46,7 +46,7 @@ and the `garbage` case asks for 1500 odd addresses.
 - The Content-Security-Policy allows only our own style, script and pictures: no inline scripts or styles. `raw` files are
   sent as text, as a download or as a picture, in a sandbox.
 - A few kB of Markdown can stand for gigabytes of HTML. `gitd-web --markdown`, started for each file, converts it with
-  500 MB of memory, 5 seconds and 2 MB of output. A file that needs more is shown as text.
+  250 MB of memory, 5 seconds and 2 MB of output. A file that needs more is shown as text.
 - Commands offered for pasting are quoted for the shell, and name the commit that was shown.
 
 ## Limits

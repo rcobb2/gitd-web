@@ -66,6 +66,7 @@ priv fn belongs(b: [u8], at: u64, p: u64) -> bool {
     // Joins what is around it, or chooses the look of the one before.
     if p == 0x200c || p == 0x200d { return before >= 0x300 && (!unseen(before) || before == 0xfe0f) }
     if p == 0xfe0e || p == 0xfe0f { return (before >= 0xa0 && !unseen(before)) || before == '#' || before == '*' || (before >= '0' && before <= '9') }
+    if p >= 0x180b && p <= 0x180f { return before >= 0x1800 && before < 0x18b0 && !unseen(before) }
     if (p >= 0xfe00 && p <= 0xfe0f) || (p >= 0xe0100 && p <= 0xe01ef) { return before >= 0x300 && !unseen(before) }
     // The flags of England, Scotland and Wales are a black flag and up to six letters.
     if p >= 0xe0020 && p <= 0xe007f {
@@ -153,7 +154,7 @@ test "text cannot become markup" {
     assert esc("a\u{3164}\u{FFA0}\u{115F}\u{1160}\u{AD}\u{34F}\u{180E}\u{85}") == "a[U+3164][U+FFA0][U+115F][U+1160][U+00AD][U+034F][U+180E][U+0085]"
     // Whole messages have been hidden in rows of these.
     assert esc("x\u{FE00}\u{E0101}") == "x[U+FE00][U+E0101]" && esc("❤\u{FE0F}\u{FE01}") == "❤\u{FE0F}[U+FE01]"
-    for fine in ["❤\u{FE0F}\u{200D}🔥", "1\u{FE0F}\u{20E3}", "葛\u{E0100}", "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", "می\u{200C}خواهم", "ÿ ž"] { assert esc(fine) == fine }
+    for fine in ["❤\u{FE0F}\u{200D}🔥", "1\u{FE0F}\u{20E3}", "葛\u{E0100}", "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", "می\u{200C}خواهم", "ÿ ž", "ᠠ\u{180B}"] { assert esc(fine) == fine }
     assert esc("👩\u{200D}💻 “ok” 漢 é") == "👩\u{200D}💻 “ok” 漢 é"
     assert visible("<a\u{202E}>é") == "<a[U+202E]>é"
     assert esc("") == ""

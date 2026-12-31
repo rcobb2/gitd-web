@@ -4,7 +4,7 @@ namespace web.files
 const TEXT_BYTES: u64 = 2_000_000
 const README_BYTES: u64 = 200_000
 const MARKDOWN_BYTES: u64 = 2_000_000
-const MARKDOWN_KB: u64 = 500_000
+const MARKDOWN_KB: u64 = 250_000
 const MARKDOWN_SECONDS: u64 = 5
 const LINES: u64 = 20_000
 const LINE_BYTES: u64 = 4000

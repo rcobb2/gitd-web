@@ -67,8 +67,10 @@ pub fn files(patch: str, room: u64) -> Vec<File> {
 /// Whether some lines end the Windows way and others next to them do not.
 fn mixed(lines: Vec<str>) -> bool {
     let (with, without) = (false, false)
-    for line in lines {
-        if line.starts_with("@") || line.starts_with("\\") { continue }
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        // The last line of a file may have no end at all, which git says below it.
+        if line.starts_with("@") || line.starts_with("\\") || (i + 1 < lines.len() && lines[i + 1].starts_with("\\")) { continue }
         if line.ends_with("\r") { with = true } else { without = true }
     }
     with && without
@@ -231,5 +233,5 @@ test "a patch is split into its files" {
     assert files("diff --git \"a/q\\\"\" \"b/q\\\"\"\nnew file mode 100755\n", 9)[0].name == "q\""
     let short = files(patch, 3)
     assert short[0].cut && short[0].lines.len() == 3 && short[0].added == 2
-    assert !mixed(["@@ x", "-a\r", "+b\r", " c\r"]) && mixed([" c", "+b\r"]) && mixed(["-a", "+a\r"])
+    assert !mixed(["@@ x", "-a\r", "+b\r", " c\r"]) && mixed([" c", "+b\r"]) && !mixed(["-a\r", "+b", "\\ No newline"]) && mixed(["-a", "+a\r"])
 }

@@ -311,8 +311,21 @@ def work(w):
     w.git("checkout", "-q", "main")
     w.git("branch", "-q", "-D", "large")
     for path in ("/proj", f"/proj/-/commit/{tip}"):
-        assert "tests passed" in w.page(path).text and "check results than fit" in w.page(path).text
+        assert "tests passed" in w.page(path).text and "some are missing" in w.page(path).text
     w.git("push", "-q", "origin", ":refs/heads/agent/a-large/_results")
+    (w.bare / "refs/heads/agent/evil").mkdir(parents=True)
+    forge(w, w.bare, "agent/evil/_results", head="")
+    assert "tests passed" in w.page("/proj").text and "some are missing" in w.page("/proj").text
+    (w.bare / "refs/heads/agent/evil/_results").unlink()
+    # Failures are not among those left out, and names that only start alike are different checks.
+    done = w.commit("many checks")
+    w.git("push", "-q", "origin", "main:refs/heads/checked")
+    for name, status in [("n" * 70 + "-a", "fail"), *((f"c{i}", "pass") for i in range(25)), ("n" * 70 + "-b", "pass")]:
+        w.gitd("result", "add", done, "--name", name, "--status", status, "--repo", "proj")
+    shown = w.page(f"/proj/-/commit/{done}").text
+    assert "bytes) failed" in shown and "and 7 more" in shown, shown[:900]
+    w.git("push", "-q", "origin", ":refs/heads/checked")
+    w.git("reset", "-q", "--hard", "HEAD~1")
     # A result cannot claim a time that nothing comes after.
     w.git("checkout", "-q", "--orphan", "forged")
     w.git("rm", "-q", "-r", "-f", ".")
@@ -323,7 +336,7 @@ def work(w):
     w.git("checkout", "-q", "main")
     w.git("branch", "-q", "-D", "forged")
     assert "tests failed" not in w.page("/proj").text and b"on box" in w.ask("/proj")[2]
-    assert "check results than fit" not in w.page("/proj").text
+    assert "some are missing" not in w.page("/proj").text
     assert "tests passed" in w.page("/proj").text
     assert "_results" not in shown and "_saved" not in shown
     # What the agent has not committed yet is one click from its branch.
@@ -427,6 +440,12 @@ def hostile(w):
         assert name in w.page("/odd").text, "hidden by its name"
     assert "left out" in w.page(f"/odd/-/commit/{forge(w, bare, 'body', message='s' + chr(10) * 2 + 'b' * 300_000)}").text
     assert "xxx" in w.page("/odd/-/log/big/").text
+    # Neither do very many.
+    refs = "".join(f"create refs/{kind}/{i:05} {w.first}\n" for i in range(7000) for kind in ("heads/lots", "tags/lots"))
+    w.git("--git-dir", bare, "update-ref", "--stdin", inp=refs.encode())
+    lots = w.page("/odd")
+    assert "/odd/-/branch/ahead" in lots.links and "first" in lots.text and "more" in lots.text and "the latest 200" in lots.text
+    w.git("--git-dir", bare, "update-ref", "--stdin", inp=refs.replace("create", "delete").encode())
     # The default branch is gone: nobody knows what is finished.
     w.git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/later")
     repo = w.page("/odd")
@@ -471,7 +490,8 @@ def readme(w):
 
 
 def memory(pid):
-    """The most it ever had."""
+    """The most it ever had. `gitd web` waits for the program that does the work."""
+    pid = next(iter(open(f"/proc/{pid}/task/{pid}/children").read().split()), pid)
     return next(int(x.split()[1]) * 1000 for x in open(f"/proc/{pid}/status") if x.startswith("VmHWM"))
 
 

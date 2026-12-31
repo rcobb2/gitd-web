@@ -138,7 +138,8 @@ const SUBJECT_BYTES: u64 = 300
 /// Of the subjects in a list: larger objects are not read for one.
 const OBJECT_BYTES: u64 = 20_000
 const BATCH_BYTES: u64 = 8_000_000
-const BATCH_IDS: u64 = 5000
+/// Linux takes at most 128 kB as one argument.
+const BATCH_IDS: u64 = 1500
 
 /// Reads the text of an object as it was pushed. git's own reading of it ends at the first that is malformed.
 fn facts(object: str) -> Facts {
@@ -367,8 +368,9 @@ pub fn Repo.results(r: Repo, now: i64) -> Listed<Result> needs { std.sys.Process
     if owners.is_empty() { return Listed { list: out, cut: false } }
     let cut = false
     let got = r.results_of(owners, LIST_BYTES)?
-    if got.cut {
-        // One machine's must not push out those of the others.
+    // 1: nothing found. More: git gave up, at a commit that it cannot read.
+    if got.cut || got.code > 1 {
+        // One machine's must not take those of the others with it.
         cut = true
         for i in 0..std.num.min<u64>(owners.len(), OWNERS) { read_results(mut out, r.results_of([owners[i].clone()], LIST_BYTES / 8)?.text(), now) }
     } else { read_results(mut out, got.text(), now) }
@@ -395,8 +397,6 @@ fn read_results(mut out: Vec<Result>, text: str, now: i64) {
         let owner = place[0].split("/")
         found.commit = place[1].split("/")[0].clone()
         found.machine = if owner.len() > 3 { owner[3].clone() } else { "" }
-        found.name = web.words.cut(found.name, 60)
-        found.note = web.words.cut(found.note, 300)
         // One from the future would be the last word for ever.
         if found.time > now + 86_400 { found.time = 0 }
         out.push(found.clone())
