@@ -28,17 +28,42 @@ pub fn Html.link(mut h: Html, href: str, text: str) {
     h.raw("</a>")
 }
 
-/// Characters that reorder what a reader sees, so that code does not read as what it does.
-priv fn hidden(b: [u8], at: u64) -> str {
-    if at + 2 >= b.len || b[at] != 0xe2 { return "" }
-    let last = b[at + 2]
-    if b[at + 1] == 0x80 && last >= 0xaa && last <= 0xae {
-        return ["202A", "202B", "202C", "202D", "202E"][(last - 0xaa).to_u64()].clone()
+/// Characters that cannot be seen, or that reorder what a reader sees, so that code does not read as what it
+/// does. Gives the code point and its bytes, or 0 for any other character.
+priv fn hidden(b: [u8], at: u64) -> (u64, u64) {
+    let c = b[at]
+    if c < 0xd8 { return (0, 0) }
+    let left = b.len - at
+    if c == 0xd8 { return if left > 1 && b[at + 1] == 0x9c { (0x61c, 2) } else { (0, 0) } }
+    if left > 2 && c >= 0xe0 && c < 0xf0 {
+        let point = ((c & 15).to_u64() << 12) | ((b[at + 1] & 63).to_u64() << 6) | (b[at + 2] & 63).to_u64()
+        // Joiners belong to some scripts and to emoji, where another character than ASCII comes before them.
+        if point == 0x200c || point == 0x200d { return if at == 0 || b[at - 1] < 0x80 { (point, 3) } else { (0, 0) } }
+        let odd = point == 0x200b || point == 0x200e || point == 0x200f || (point >= 0x2028 && point <= 0x202e) || (point >= 0x2060 && point <= 0x206f) || point == 0xfeff
+        return if odd { (point, 3) } else { (0, 0) }
     }
-    if b[at + 1] == 0x81 && last >= 0xa6 && last <= 0xa9 {
-        return ["2066", "2067", "2068", "2069"][(last - 0xa6).to_u64()].clone()
+    if left > 3 && c == 0xf3 && b[at + 1] == 0xa0 { return (0xe0000 | ((b[at + 2] & 63).to_u64() << 6) | (b[at + 3] & 63).to_u64(), 4) }
+    (0, 0)
+}
+
+priv fn mark(point: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[U+")
+    out.push_hex(point, 4, .Upper)
+    out.push_str("]")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The text with hidden characters written out, for what `text` does not see.
+pub fn visible(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let at: u64 = 0
+    while at < b.len {
+        let (point, width) = hidden(b, at)
+        if width > 0 { out.push_str(mark(point)); at += width } else { out.push_byte(b[at]); at += 1 }
     }
-    ""
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn escape(mut out: std.bytes.Bytes, text: str) {
@@ -52,12 +77,11 @@ priv fn escape(mut out: std.bytes.Bytes, text: str) {
             match c {
                 '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", 39 => "&#39;",
                 9 | 10 => "",
-                13 => " ",
-                0xe2 => {
-                    let code = hidden(b, at)
-                    if code.is_empty() { "" } else { width = 3; "[U+$code]" }
+                13 => "␍",
+                _ => if c < 32 || c == 127 { "\u{FFFD}" } else if c < 0xd8 { "" } else {
+                    let (point, bytes) = hidden(b, at)
+                    if bytes == 0 { "" } else { width = bytes; mark(point) }
                 },
-                _ => if c < 32 || c == 127 { "\u{FFFD}" } else { "" },
             }
         }
         if !instead.is_empty() {
@@ -81,6 +105,11 @@ test "text cannot become markup" {
     assert esc("tab\tline\nbell\u{7}") == "tab\tline\nbell\u{FFFD}"
     assert esc("héllo — ok") == "héllo — ok"
     assert esc("x\u{202E}y\u{2066}z\u{2069}") == "x[U+202E]y[U+2066]z[U+2069]"
+    assert esc("# harmless\rrun()") == "# harmless␍run()"
+    assert esc("a\u{200B}b\u{200D}c\u{2028}\u{FEFF}") == "a[U+200B]b[U+200D]c[U+2028][U+FEFF]"
+    assert esc("\u{E0041}\u{61C}") == "[U+E0041][U+061C]"
+    assert esc("👩\u{200D}💻 “ok” 漢 é") == "👩\u{200D}💻 “ok” 漢 é"
+    assert visible("<a\u{202E}>é") == "<a[U+202E]>é"
     assert esc("") == ""
 }
 

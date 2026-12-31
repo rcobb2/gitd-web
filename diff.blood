@@ -6,17 +6,21 @@ const PATCH_BYTES: u64 = 2_000_000
 const LONG: u64 = 500
 /// Rows on one page. Browsers get slow with more.
 const ROWS: u64 = 20_000
+const FILES: u64 = 3000
 const LINE_BYTES: u64 = 2000
 
-pub struct File { name: str, added: u64, removed: u64, binary: bool, notes: Vec<str>, lines: Vec<str> }
+/// `lines` may be fewer than were added and removed.
+pub struct File { name: str, added: u64, removed: u64, binary: bool, cut: bool, line_ends: bool, notes: Vec<str>, lines: Vec<str> }
 
-fn new_file() -> File { File { name: "", added: 0, removed: 0, binary: false, notes: [], lines: [] } }
+fn new_file() -> File { File { name: "", added: 0, removed: 0, binary: false, cut: false, line_ends: false, notes: [], lines: [] } }
 
 /// Splits a patch into files. A line of a file's contents always starts with ` `, `+`, `-` or `\`, so
 /// nothing in a file can pass for the start of the next.
-pub fn files(patch: str) -> Vec<File> {
+/// Keeps at most `room` lines.
+pub fn files(patch: str, room: u64) -> Vec<File> {
     let out: Vec<File> = []
     let now = new_file()
+    let room = room
     let any = false
     let inside = false
     for line in patch.split("\n") {
@@ -32,9 +36,15 @@ pub fn files(patch: str) -> Vec<File> {
         if !inside {
             if line.starts_with("+++ b/") { now.name = line[6..line.len()].clone() }
             else if line.starts_with("--- a/") { now.name = line[6..line.len()].clone() }
-            else if line.starts_with("rename from ") { now.notes.push("renamed from ${line[12..line.len()]}") }
-            else if line.starts_with("rename to ") { now.name = line[10..line.len()].clone() }
-            else if line.starts_with("new file") { now.notes.push("new") }
+            else if line.starts_with("+++ \"b/") || line.starts_with("--- \"a/") {
+                let name = unquoted(line[4..line.len()].clone())
+                now.name = name[2..name.len()].clone()
+            }
+            else if line.starts_with("rename from ") { now.notes.push("renamed from ${unquoted(line[12..line.len()].clone())}") }
+            else if line.starts_with("rename to ") { now.name = unquoted(line[10..line.len()].clone()) }
+            else if line.starts_with("new file") {
+                now.notes.push(if line.ends_with("100755") { "new, executable" } else if line.ends_with("120000") { "new link" } else if line.ends_with("160000") { "new submodule" } else { "new" })
+            }
             else if line.starts_with("deleted file") { now.notes.push("deleted") }
             else if line.starts_with("new mode ") { now.notes.push("mode ${line[9..line.len()]}") }
             else if line.starts_with("Binary files ") { now.binary = true }
@@ -43,17 +53,55 @@ pub fn files(patch: str) -> Vec<File> {
         if line.is_empty() { continue }
         if line.starts_with("+") { now.added += 1 }
         if line.starts_with("-") { now.removed += 1 }
+        if room == 0 { now.cut = true; continue }
+        room -= 1
         now.lines.push(line.clone())
     }
     if any { out.push(now) }
+    for f in mut out { f.line_ends = mixed(f.lines) }
     // git ends a name that has a space in it with a tab, and quotes one with odd characters.
     for f in mut out { if f.name.ends_with("\t") { f.name = f.name[0..f.name.len() - 1].clone() } }
     out
 }
 
+/// Whether some of the changed lines end the Windows way and others do not.
+fn mixed(lines: Vec<str>) -> bool {
+    let (with, without) = (false, false)
+    for line in lines {
+        if !line.starts_with("+") && !line.starts_with("-") { continue }
+        if line.ends_with("\r") { with = true } else { without = true }
+    }
+    with && without
+}
+
+/// The name in `"a\\"b\\001"`, as git writes one with a quote, a backslash or a control character in it. Any other
+/// comes back as it is.
+fn unquoted(text: str) -> str {
+    if !text.starts_with("\"") { return text.clone() }
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 1
+    while at < b.len && b[at] != '"' {
+        if b[at] != 92 || at + 1 >= b.len { out.push_byte(b[at]); at += 1; continue }
+        let c = b[at + 1]
+        if c >= '0' && c <= '3' && at + 3 < b.len {
+            out.push_byte(((c & 3) << 6) | ((b[at + 2] & 7) << 3) | (b[at + 3] & 7))
+            at += 4
+            continue
+        }
+        out.push_byte(match c { 'n' => 10, 't' => 9, 'r' => 13, 'a' => 7, 'b' => 8, 'f' => 12, 'v' => 11, _ => c })
+        at += 2
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// From `diff --git a/NAME b/NAME`, for files whose patch names them nowhere else.
 fn header_name(line: str) -> str {
     let rest = line[11..line.len()].clone()
+    if rest.starts_with("\"a/") {
+        let name = unquoted(rest)
+        return name[2..name.len()].clone()
+    }
     if rest.len() < 5 || rest.len() % 2 == 0 { return rest }
     let half = rest.len() / 2
     if !rest.is_char_boundary(half) || !rest.starts_with("a/") || !rest.is_char_boundary(half + 1) { return rest }
@@ -69,26 +117,25 @@ fn starts(line: str) -> (u64, u64) {
     (std.num.parse_u64(first[1..first.len()]) ?? 0, std.num.parse_u64(second[1..second.len()]) ?? 0)
 }
 
-pub fn show(mut h: web.html.Html, repo: web.git.Repo, from: str, to: str) needs { std.sys.Process } fails { web.Error } {
+pub fn show(mut h: web.html.Html, repo: web.git.Repo, from: str, to: str) needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let words: Vec<str> = ["diff-tree", "-r", "-p", "-M", "--no-ext-diff", "--no-textconv", "--no-commit-id", "--root"]
     if !from.is_empty() { words.push(from.clone()) }
     words.push(to.clone())
     let got = repo.git(words, PATCH_BYTES)?
     if !got.ok() { fail web.Error.Broken { what: "git cannot compare these commits" } }
-    let list = files(got.text())
+    let list = files(got.text(), ROWS)
     let (added, removed): (u64, u64) = (0, 0)
     for f in list { added += f.added; removed += f.removed }
     h.raw("<h2>Changes <span class=\"n\">${web.page.plural(list.len(), "file")}${if got.cut { " or more" } else { "" }}</span> <span class=\"good\">+$added</span> <span class=\"bad\">−$removed</span></h2>")
-    let rows: u64 = 0
-    let left: u64 = 0
+    let left = false
     for i in 0..list.len() {
-        if rows > ROWS { left += 1; continue }
-        rows += list[i].lines.len()
+        if list[i].cut { left = true }
+        if list[i].cut && list[i].lines.is_empty() || i >= FILES { left = true; continue }
         one(mut h, repo.name, to, list[i], i)
     }
-    if left > 0 || got.cut {
-        h.raw("<p class=\"note\">This is too much for one page, so it stops here. See the rest with <code>git diff ")
-        h.text(if from.is_empty() { to } else { "${web.page.short(from)} ${web.page.short(to)}" })
+    if left || got.cut {
+        h.raw("<p class=\"note\">This is too much for one page, so it stops here. See all of it with <code>git ")
+        h.text(if from.is_empty() { "show ${web.page.short(to)}" } else { "diff ${web.page.short(from)} ${web.page.short(to)}" })
         h.raw("</code>.</p>")
     }
 }
@@ -101,7 +148,7 @@ fn one(mut h: web.html.Html, name: str, to: str, f: File, number: u64) {
     for n in f.notes { h.el("span", "dim", "$n ") }
     if f.added > 0 { h.raw("<span class=\"good\">+${f.added}</span> ") }
     if f.removed > 0 { h.raw("<span class=\"bad\">−${f.removed}</span> ") }
-    if web.git.valid_path(f.name) && !f.notes.contains("deleted") { h.link(web.url.at(name, "files", to, f.name), "open") }
+    if web.git.valid_path(f.name) && !f.name.contains("\u{FFFD}") && !f.notes.contains("deleted") { h.link(web.url.at(name, "files", to, f.name), "open") }
     h.raw("</summary>")
     if f.binary { h.raw("<p class=\"md dim\">Not text.</p>") }
     if !f.lines.is_empty() {
@@ -125,7 +172,9 @@ fn one(mut h: web.html.Html, name: str, to: str, f: File, number: u64) {
                 old += 1
                 new += 1
             } else { h.raw("<tr class=\"hunk\"><td class=\"no\"></td><td class=\"no\"></td><td>") }
-            h.text(web.words.cut(line, LINE_BYTES))
+            // The end of a Windows line only matters where a change is about it.
+            let ended = line.ends_with("\r") && !f.line_ends
+            h.text(web.words.cut(if ended { line[0..line.len() - 1].clone() } else { line.clone() }, LINE_BYTES))
             h.raw("</td></tr>")
         }
         h.raw("</table></div>")
@@ -133,7 +182,7 @@ fn one(mut h: web.html.Html, name: str, to: str, f: File, number: u64) {
     h.raw("</details>\n")
 }
 
-pub fn commit(g: web.gitd.Gitd, name: str, asked: str) -> web.page.Page needs { std.sys.Process } fails { web.Error } {
+pub fn commit(g: web.gitd.Gitd, name: str, asked: str) -> web.page.Page needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let repo = g.repo(name)?
     let id = repo.commit(asked)?
     let found = repo.log(id, "", 0, 1)?
@@ -142,14 +191,15 @@ pub fn commit(g: web.gitd.Gitd, name: str, asked: str) -> web.page.Page needs { 
     let h = web.html.Html.new()
     h.el("h1", "", if c.subject.is_empty() { "(no message)" } else { c.subject })
     h.raw("<p>")
-    web.page.checks(mut h, repo.results(repo.branches("")?)?, id)
+    web.page.checks(mut h, repo.results(repo.branches("")?.list, web.now())?, id)
     h.text(c.author)
     h.raw(" · <span class=\"dim\">")
     h.time(c.time)
     h.raw("</span> · <code>$id</code></p>")
-    if !c.body.is_empty() {
+    let body = repo.message(id)?
+    if !body.is_empty() {
         h.raw("<div class=\"panel\"><pre class=\"message\">")
-        h.text(c.body)
+        h.text(body)
         h.raw("</pre></div>")
     }
     h.raw("<p class=\"dim\">")
@@ -167,11 +217,16 @@ pub fn commit(g: web.gitd.Gitd, name: str, asked: str) -> web.page.Page needs { 
 
 test "a patch is split into its files" {
     let patch = "diff --git a/x y b/x y\nindex 1..2 100644\n--- a/x y\t\n+++ b/x y\t\n@@ -3,2 +3,3 @@ fn\n same\n-diff --git a/fake b/fake\n+++ b/fake\n+two\n\\ No newline at end of file\ndiff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\ndiff --git a/pic b/pic\nnew file mode 100644\nBinary files /dev/null and b/pic differ\n"
-    let f = files(patch)
+    let f = files(patch, 100)
     assert f.len() == 3
     assert f[0].name == "x y" && f[0].added == 2 && f[0].removed == 1 && f[0].lines.len() == 6
     assert f[1].name == "new" && f[1].notes == ["renamed from old"] && f[1].lines.is_empty()
     assert f[2].name == "pic" && f[2].binary && f[2].notes == ["new"]
     assert starts("@@ -12,3 +14 @@ x") == (12, 14)
-    assert files("").is_empty()
+    assert files("", 100).is_empty()
+    assert unquoted("\"a/x\\\"y\\\\z\\303\\251\\n\" \"b/") == "a/x\"y\\zé\n" && unquoted("a\\b") == "a\\b" && unquoted("\"\\") == "\\"
+    assert files("diff --git \"a/q\\\"\" \"b/q\\\"\"\nnew file mode 100755\n", 9)[0].name == "q\""
+    let short = files(patch, 3)
+    assert short[0].cut && short[0].lines.len() == 3 && short[0].added == 2
+    assert !mixed(["-a\r", "+b\r", " c"]) && mixed(["-a", "+a\r"])
 }

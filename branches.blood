@@ -3,23 +3,25 @@ namespace web.branches
 
 const SHOWN_COMMITS: u64 = 100
 
-pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Process } fails { web.Error } {
+pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let repo = g.repo(name)?
     let main = repo.main()?
-    let all = repo.branches(main)?
-    let results = repo.results(all)?
+    let web.git.Listed { list: all, cut } = repo.branches(main)?
+    let results = repo.results(all, web.now())?
     let workers = [web.gitd.Worker { ..w.clone() } for w in g.workers() if w.repo == name]
     let h = web.html.Html.new()
 
     let conflicts: Vec<web.git.Branch> = []
     let open: Vec<web.git.Branch> = []
     let landed: Vec<web.git.Branch> = []
+    let unknown: Vec<web.git.Branch> = []
     let first: Option<web.git.Branch> = .None
     for b in all {
         if web.git.is_internal(b.name) { continue }
         let own = web.git.Branch { ..b.clone() }
         if b.name == main { first = .Some(move own) }
         else if b.name.starts_with("conflict/") { conflicts.push(move own) }
+        else if !b.known { unknown.push(move own) }
         else if b.ahead > 0 { open.push(move own) }
         else { landed.push(move own) }
     }
@@ -55,6 +57,11 @@ pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Proces
         h.raw("<p class=\"dim\">Another keeper or remote has its own version of these branches.</p>")
         rows(mut h, name, conflicts, results, workers)
     }
+    if cut { h.raw("<p class=\"note\">There are more branches than fit here.</p>") }
+    if !unknown.is_empty() {
+        web.page.heading(mut h, "Branches", unknown.len())
+        rows(mut h, name, unknown, results, workers)
+    }
     if !open.is_empty() {
         web.page.heading(mut h, "Not in $main", open.len())
         rows(mut h, name, open, results, workers)
@@ -66,9 +73,9 @@ pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Proces
         rows(mut h, name, landed, results, workers)
         h.raw("</details>")
     }
-    let tags = repo.tags()?
+    let web.git.Listed { list: tags, cut: more_tags } = repo.tags()?
     if !tags.is_empty() {
-        h.raw("<h2>Tags <span class=\"n\">${if tags.len() == 200 { "the latest 200" } else { "${tags.len()}" }}</span></h2><details class=\"plain\" id=\"tags\"><summary>Show</summary><div class=\"panel\"><table class=\"list\">")
+        h.raw("<h2>Tags <span class=\"n\">${if more_tags { "the latest ${tags.len()}" } else { "${tags.len()}" }}</span></h2><details class=\"plain\" id=\"tags\"><summary>Show</summary><div class=\"panel\"><table class=\"list\">")
         for t in tags {
             h.raw("<tr><td class=\"name\">")
             h.link(web.url.at(name, "log", t.name, ""), t.name)
@@ -109,7 +116,7 @@ fn rows(mut h: web.html.Html, name: str, branches: Vec<web.git.Branch>, results:
 }
 
 /// What one branch would bring to the default branch.
-pub fn one(g: web.gitd.Gitd, name: str, branch: str) -> web.page.Page needs { std.sys.Process } fails { web.Error } {
+pub fn one(g: web.gitd.Gitd, name: str, branch: str) -> web.page.Page needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let repo = g.repo(name)?
     let main = repo.main()?
     let id = repo.commit(branch)?
@@ -124,7 +131,7 @@ pub fn one(g: web.gitd.Gitd, name: str, branch: str) -> web.page.Page needs { st
         return web.page.Page { title: "$branch · $name", repo: name.clone(), ref: branch.clone(), tab: "branches", live: true, body: h }
     }
     let ahead = repo.count(id, base)?
-    let results = repo.results(repo.branches("")?)?
+    let results = repo.results(repo.branches("")?.list, web.now())?
     h.raw("<p>")
     for w in g.workers() { if w.repo == name && w.branch == branch { web.page.state(mut h, w.state) } }
     web.page.checks(mut h, results, id)
@@ -143,7 +150,7 @@ pub fn one(g: web.gitd.Gitd, name: str, branch: str) -> web.page.Page needs { st
     }
     if ahead == 0 { return web.page.Page { title: "$branch · $name", repo: name.clone(), ref: branch.clone(), tab: "branches", live: true, body: h } }
 
-    if !branch.starts_with("conflict/") {
+    if !branch.starts_with("conflict/") && !branch.starts_with("-") {
         h.raw("<details class=\"plain\" id=\"land\"><summary>Land it</summary><div class=\"panel\"><pre class=\"cmd\">")
         h.text("gitd land ${web.words.quote(name)} ${web.words.quote("$branch:$id")}")
         h.raw("</pre></div><p class=\"dim\">Only if the branch is still as shown here. Add <code>--check 'COMMAND'</code> to test it first.</p></details>")

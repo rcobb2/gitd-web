@@ -70,7 +70,7 @@ pub fn checks(mut h: web.html.Html, results: Vec<web.git.Result>, commit: str) {
     for r in results {
         if r.commit != commit || !seen.insert(r.name.clone()) { continue }
         let good = r.status == "pass"
-        h.raw("<span class=\"pill ${if good { "good" } else { "bad" }}\" title=\"${web.html.esc(r.note)}\">")
+        h.raw("<span class=\"pill ${if good { "good" } else { "bad" }}\" title=\"${web.html.esc(if r.note.is_empty() { "on ${r.machine}" } else { "on ${r.machine}: ${r.note}" })}\">")
         h.text(if good { "${r.name} passed" } else { "${r.name} failed" })
         h.raw("</span>")
     }

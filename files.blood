@@ -2,14 +2,29 @@
 namespace web.files
 
 const TEXT_BYTES: u64 = 2_000_000
-const README_BYTES: u64 = 500_000
+const README_BYTES: u64 = 200_000
+const MARKDOWN_GROWTH: u64 = 4_000_000
 const LINES: u64 = 20_000
 const LINE_BYTES: u64 = 4000
 const RAW_BYTES: u64 = 30_000_000
 const PER_PAGE: u64 = 50
 
 /// What the address calls HEAD is the default branch.
-fn named(repo: web.git.Repo, ref: str) -> str needs { std.sys.Process } fails { web.Error } { if ref == "HEAD" { repo.main()? } else { ref.clone() } }
+fn named(repo: web.git.Repo, ref: str) -> str needs { std.sys.Process, std.sys.Clock } fails { web.Error } { if ref == "HEAD" { repo.main()? } else { ref.clone() } }
+
+/// The commit to show. `.None` when nothing was pushed to the default branch yet.
+fn start(repo: web.git.Repo, asked: str, ref: str) -> Option<str> needs { std.sys.Process } fails { web.Error } {
+    try { .Some(repo.commit(ref)?) } catch {
+        web.Error.Missing { what } => if asked == "HEAD" { .None } else { fail web.Error.Missing { what } },
+        e => fail e,
+    }
+}
+
+fn nothing(name: str, tab: str) -> web.page.Page {
+    let h = web.html.Html.new()
+    h.raw("<p>Nothing here yet.</p>")
+    web.page.Page { title: name.clone(), repo: name.clone(), tab: tab.clone(), live: true, body: h }
+}
 
 fn crumbs(mut h: web.html.Html, name: str, ref: str, path: str) {
     h.raw("<h1><a href=\"${web.url.at(name, "files", ref, "")}\">")
@@ -31,10 +46,10 @@ fn crumbs(mut h: web.html.Html, name: str, ref: str, path: str) {
 
 fn missing(path: str, ref: str) -> web.Error { web.Error.Missing { what: "There is no “$path” in ${web.page.short_ref(ref)}." } }
 
-pub fn page(g: web.gitd.Gitd, name: str, asked: str, path: str) -> web.page.Page needs { std.sys.Process } fails { web.Error } {
+pub fn page(g: web.gitd.Gitd, name: str, asked: str, path: str) -> web.page.Page needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let repo = g.repo(name)?
     let ref = named(repo, asked)?
-    let id = repo.commit(ref)?
+    let .Some(id) = start(repo, asked, ref)? else { return nothing(name, "files") }
     let clean = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
     if !clean.is_empty() && !web.git.valid_path(clean) { fail missing(path, ref) }
     let h = web.html.Html.new()
@@ -44,14 +59,14 @@ pub fn page(g: web.gitd.Gitd, name: str, asked: str, path: str) -> web.page.Page
     web.page.Page { title: "${if clean.is_empty() { "Files" } else { clean }} · $name", repo: name.clone(), ref, tab: "files", body: h }
 }
 
-fn directory(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: str, list: Vec<web.git.Entry>)
-    needs { std.sys.Process } fails { web.Error }
+fn directory(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: str, found: web.git.Listed<web.git.Entry>)
+    needs { std.sys.Process, std.sys.Clock } fails { web.Error }
 {
     let front = if path.is_empty() { "" } else { "$path/" }
     let readme = ""
     h.raw("<div class=\"panel\"><table class=\"list\">")
     for want_dirs in [true, false] {
-        for e in list {
+        for e in found.list {
             let dir = e.kind == "tree"
             if dir != want_dirs { continue }
             h.raw("<tr><td class=\"name\">")
@@ -68,17 +83,42 @@ fn directory(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: 
         }
     }
     h.raw("</table></div>")
+    if found.cut { h.raw("<p class=\"note\">There are more files than fit here.</p>") }
     if readme.is_empty() { return }
     if repo.file(id, "$front$readme", README_BYTES)? is .Some(b) {
         if b.size > README_BYTES { return }
+        let .Some(shown) = markdown(std.text.from_utf8_lossy(b.bytes.view_of())) else { return }
         h.raw("<div class=\"panel file md\">")
-        h.raw(markdown(std.text.from_utf8_lossy(b.bytes.view_of())))
+        h.raw(shown)
         h.raw("</div>")
     }
 }
 
 /// The `md` package escapes HTML in the text and drops links that are not web, mail or relative ones.
-fn markdown(text: str) -> str { md.to_html_with(text, md.Options.gfm()) }
+/// `.None` for one that would grow too large: every use of a link repeats its whole address and title.
+fn markdown(text: str) -> Option<str> {
+    let uses: u64 = 0
+    let b: [u8] = text
+    for c in b { if c == '[' { uses += 1 } }
+    let longest: u64 = 0
+    let size: u64 = 0
+    let defines = false
+    for line in text.split("\n") {
+        if line.trim().is_empty() { size = 0; defines = false; continue }
+        size += line.len() + 1
+        if line.contains("]:") { defines = true }
+        if defines { longest = std.num.max<u64>(longest, size) }
+    }
+    if uses * longest > MARKDOWN_GROWTH { return .None }
+    .Some(md.to_html_with(web.html.visible(text), md.Options.gfm()))
+}
+
+test "a README stays about as large as it is" {
+    let links = "[a]: /x \"${"y".repeat(3000)}\"\n\n${"[a] ".repeat(3000)}"
+    assert markdown(links) is .None
+    assert markdown("# Hi\n\n[a]: /x\n\n[a] and [a]") is .Some(_)
+    assert (markdown("`x\u{202E}y`") ?? "").contains("[U+202E]")
+}
 
 pub fn size(n: u64) -> str {
     if n < 1000 { "$n B" } else if n < 1_000_000 { "${n / 1000} kB" } else { "${n / 1_000_000} MB" }
@@ -99,7 +139,7 @@ fn picture(path: str) -> str {
 
 fn is_binary(bytes: [u8]) -> bool { std.bytes.find_byte(bytes, 0, std.num.min<u64>(bytes.len, 8000), 0) < std.num.min<u64>(bytes.len, 8000) }
 
-fn file(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: str) needs { std.sys.Process } fails { web.Error } {
+fn file(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: str) needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let .Some(b) = repo.file(id, path, TEXT_BYTES)? else { fail missing(path, ref) }
     let raw = web.url.at(repo.name, "raw", ref, path)
     h.raw("<p class=\"dim\">${size(b.size)} · ")
@@ -114,9 +154,10 @@ fn file(mut h: web.html.Html, repo: web.git.Repo, id: str, ref: str, path: str) 
         return
     }
     let text = std.text.from_utf8_lossy(b.bytes.view_of())
-    if extension(path) == "md" && b.size <= README_BYTES {
+    let page: Option<str> = if extension(path) == "md" && b.size <= README_BYTES { markdown(text) } else { .None }
+    if page is .Some(shown) {
         h.raw("<div class=\"panel md\">")
-        h.raw(markdown(text))
+        h.raw(shown)
         h.raw("</div><details class=\"plain\" id=\"source\"><summary>Source</summary>")
         code(mut h, text, path)
         h.raw("</details>")
@@ -159,7 +200,7 @@ fn tone(t: syntax.Tone) -> str {
 pub struct Raw { pub kind: str, pub bytes: Vec<u8> }
 
 /// The bytes of a file. Everything but pictures is sent as plain text or as a download, never as a page.
-pub fn raw(g: web.gitd.Gitd, name: str, asked: str, path: str) -> Raw needs { std.sys.Process } fails { web.Error } {
+pub fn raw(g: web.gitd.Gitd, name: str, asked: str, path: str) -> Raw needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let repo = g.repo(name)?
     let ref = named(repo, asked)?
     let id = repo.commit(ref)?
@@ -171,17 +212,17 @@ pub fn raw(g: web.gitd.Gitd, name: str, asked: str, path: str) -> Raw needs { st
     Raw { kind, bytes: move b.bytes }
 }
 
-pub fn log(g: web.gitd.Gitd, name: str, asked: str, path: str, skip: u64) -> web.page.Page needs { std.sys.Process } fails { web.Error } {
+pub fn log(g: web.gitd.Gitd, name: str, asked: str, path: str, skip: u64) -> web.page.Page needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let repo = g.repo(name)?
     let ref = named(repo, asked)?
-    let id = repo.commit(ref)?
+    let .Some(id) = start(repo, asked, ref)? else { return nothing(name, "log") }
     if !path.is_empty() && !web.git.valid_path(path) { fail missing(path, ref) }
     let h = web.html.Html.new()
     if !path.is_empty() { crumbs(mut h, name, ref, path) }
     let list = repo.log(id, path, skip, PER_PAGE + 1)?
     let more = list.len() > PER_PAGE
     if more { list.truncate(PER_PAGE) }
-    if list.is_empty() { h.raw("<p>No commits here.</p>") } else { web.page.commit_rows(mut h, name, list, repo.results(repo.branches("")?)?) }
+    if list.is_empty() { h.raw("<p>No commits here.</p>") } else { web.page.commit_rows(mut h, name, list, repo.results(repo.branches("")?.list, web.now())?) }
     let here = web.url.at(name, "log", ref, path)
     h.raw("<p class=\"pages\">")
     if skip > 0 { h.link(if skip <= PER_PAGE { here } else { "$here?skip=${skip - PER_PAGE}" }, "Newer") }

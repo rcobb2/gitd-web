@@ -14,6 +14,7 @@ pub struct Site {
 const WORKERS: u64 = 6
 const WAITING: u64 = 48
 const RESPONSE_BYTES: u64 = 64_000_000
+const PAGE_BYTES: u64 = 50_000_000
 
 // Nothing a repository holds can run here or load anything from elsewhere.
 const PAGE_POLICY: str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -23,26 +24,31 @@ enum Door { Open, WrongName, WrongUser }
 
 /// A page elsewhere can point its own name at 127.0.0.1 and have a browser ask here. It then sends that
 /// name, so only known ones are answered.
-fn door(site: Site, host: str, user: str) -> Door {
+///
+/// `tailscale serve` passes on whatever name its caller claims, `localhost` too, so what came through a proxy is
+/// never taken for local. It always adds `X-Forwarded-For`, which its caller cannot take out again.
+fn door(site: Site, host: str, user: str, proxied: bool) -> Door {
     let low = std.text.ascii_lower_str(host)
     let name = if low.starts_with("[") {
         let end = low.find("]") catch { _ => return Door.WrongName }
         low[0..end + 1].clone()
     } else { low.split(":")[0].clone() }
-    if name == "localhost" || name == "127.0.0.1" || name == "[::1]" { return Door.Open }
+    if !proxied && (name == "localhost" || name == "127.0.0.1" || name == "[::1]") { return Door.Open }
     if !site.hosts.contains(name) { return Door.WrongName }
     if site.users.is_empty() || site.users.contains(std.text.ascii_lower_str(user)) { Door.Open } else { Door.WrongUser }
 }
 
 test "who gets in" {
     let site = Site { gitd: web.gitd.Gitd { program: "gitd", root: "/r" }, port: 1, hosts: ["box.example.ts.net"], users: ["ada@example.com"] }
-    assert door(site, "localhost:9480", "") is .Open
-    assert door(site, "127.0.0.1", "") is .Open
-    assert door(site, "[::1]:9480", "") is .Open
-    assert door(site, "box.example.ts.net:443", "Ada@example.com") is .Open
-    assert door(site, "BOX.example.ts.net", "") is .WrongUser
-    assert door(site, "box.example.ts.net", "eve@example.com") is .WrongUser
-    for bad in ["evil.example", "127.0.0.1.evil.example", "localhost.evil.example", "", "[", "[::1", ":80"] { assert door(site, bad, "ada@example.com") is .WrongName }
+    assert door(site, "localhost:9480", "", false) is .Open
+    assert door(site, "127.0.0.1", "", false) is .Open
+    assert door(site, "[::1]:9480", "", false) is .Open
+    assert door(site, "box.example.ts.net:443", "Ada@example.com", true) is .Open
+    assert door(site, "BOX.example.ts.net", "", true) is .WrongUser
+    assert door(site, "box.example.ts.net", "eve@example.com", true) is .WrongUser
+    // Through the proxy, claiming to be local.
+    for name in ["localhost", "127.0.0.1:9480", "[::1]"] { assert door(site, name, "ada@example.com", true) is .WrongName }
+    for bad in ["evil.example", "127.0.0.1.evil.example", "localhost.evil.example", "", "[", "[::1", ":80"] { assert door(site, bad, "ada@example.com", false) is .WrongName }
 }
 
 fn headers(move r: http.Response, policy: str) -> http.Response {
@@ -59,7 +65,12 @@ fn respond(status: u16, kind: str, policy: str, move bytes: Vec<u8>, known: str)
 }
 
 fn show(status: u16, move p: web.page.Page, known: str) -> http.Response {
-    respond(status, "text/html; charset=utf-8", PAGE_POLICY, web.page.render(move p), known)
+    let bytes = web.page.render(move p)
+    if bytes.len() > PAGE_BYTES {
+        let (code, instead) = web.page.failure(web.Error.Broken { what: "This page would be too large for a browser." })
+        return respond(code, "text/html; charset=utf-8", PAGE_POLICY, web.page.render(move instead), "")
+    }
+    respond(status, "text/html; charset=utf-8", PAGE_POLICY, move bytes, known)
 }
 
 fn answer(site: Site, path: str, query: str, image: bool, known: str) -> http.Response needs { std.sys.Process, std.sys.Clock } {
@@ -89,11 +100,17 @@ fn answer(site: Site, path: str, query: str, image: bool, known: str) -> http.Re
     } }
 }
 
+/// Also when its value is not UTF-8, which `header` leaves out.
+fn present(req: http.Request, name: str) -> bool {
+    try { let _ = http.header(req.rx.view_of(), req.head(), name)?; true } catch { _ => false }
+}
+
 fn refused(what: str) -> http.Response { headers(http.Response.text(403, "gitd-web: $what\n"), PAGE_POLICY) }
 
 fn handle(site: Site, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Clock } {
     if http.unmatched_response(req) is .Some(no) { return headers(no, PAGE_POLICY) }
-    match door(site, req.header("host") ?? "", req.header("tailscale-user-login") ?? "") {
+    let proxied = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded", "via", "tailscale-user-login", "tailscale-headers-info"].any({ name => present(req, name) })
+    match door(site, req.header("host") ?? "", req.header("tailscale-user-login") ?? "", proxied) {
         .Open => {},
         .WrongName => return refused("this name is not known here; add it with --host"),
         .WrongUser => return refused("not for you"),

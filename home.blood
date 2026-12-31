@@ -3,10 +3,10 @@ namespace web.home
 
 struct Row { name: str, main: Option<web.git.Branch>, branches: u64, conflicts: u64 }
 
-fn look(repo: web.git.Repo) -> Row needs { std.sys.Process } fails { web.Error } {
+fn look(repo: web.git.Repo) -> Row needs { std.sys.Process, std.sys.Clock } fails { web.Error } {
     let main = repo.main()?
     let row = Row { name: repo.name.clone(), main: .None, branches: 0, conflicts: 0 }
-    for b in repo.branches("")? {
+    for b in repo.branches("")?.list {
         if web.git.is_internal(b.name) { continue }
         row.branches += 1
         if b.name.starts_with("conflict/") { row.conflicts += 1 }

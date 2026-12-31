@@ -71,8 +71,17 @@ class World:
         self.git("init", "-q", "-b", "main", self.src, cwd=tmp)
         self.git("remote", "add", "origin", f"http://127.0.0.1:{self.port}/proj")
         self.fill()
+        # What the user or whoever starts it has set must not reach its git.
+        (tmp / ".gitconfig").write_text("[grep]\n lineNumber = true\n column = true\n[log]\n showSignature = true\n[color]\n ui = always\n[diff]\n noprefix = true\n")
+        run = "touch " + str(tmp / "pwned")
+        self.env |= {"GIT_DIR": "/nowhere", "GIT_EXTERNAL_DIFF": run, "GIT_PAGER": run, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.external", "GIT_CONFIG_VALUE_0": run}
+        for key in ("diff.external", "diff.evil.textconv", "diff.evil.command", "core.fsmonitor", "core.pager", "gpg.program"):
+            self.run("git", "config", "--file", self.bare / "config", key, run)
+        (self.bare / "info").mkdir(exist_ok=True)
+        (self.bare / "info" / "attributes").write_text("* diff=evil\n")
         self.server = self.start("web", self.binary, "web", "--port", self.at, "--host", "Box.example.ts.net", "--user", "ada@example.com")
         until("gitd-web", lambda: self.open(self.at))
+        self.env = {k: v for k, v in self.env.items() if k not in ("GIT_DIR", "GIT_EXTERNAL_DIFF", "GIT_PAGER") and not k.startswith("GIT_CONFIG_")} | {"GIT_CONFIG_GLOBAL": "/dev/null"}
 
     def open(self, port):
         with socket.socket() as s:
@@ -205,6 +214,8 @@ def commits(w):
     assert "+++ b/fake" in c.text and "+diff --git a/fake b/fake" in c.text, "contents that look like a patch"
     root = w.page(f"/proj/-/commit/{w.first}")
     assert "body & <b>more</b>" in root.text and "Parent" not in root.text and "docs/guide.md" in root.text
+    odd = EVIL.replace("/", "_")
+    assert odd in root.text and f"/proj/-/files/{w.first}/{urllib.parse.quote(odd)}" in root.links, "a name that git quotes"
     assert f"{w.first[:9]}" in c.text and w.page(f"/proj/-/commit/{w.second[:7]}")
     w.git("checkout", "-q", "-b", "side", w.first)
     w.commit("side work", side="1\n")
@@ -259,6 +270,10 @@ def who(w):
             status, headers, body = w.ask(path, Host=host, **extra)
             assert status == want, (host, user, path, status)
             assert want == 200 or b"proj" not in body
+    # `tailscale serve` passes on the name its caller claims, so that name must not count.
+    for extra in ({"X_Forwarded_For": "100.64.0.9", "Tailscale_User_Login": "eve@example.com"}, {"X_Forwarded_For": "100.64.0.9"}, {"Tailscale_User_Login": "ada@example.com"}, {"X_Forwarded_For": b"\xff"}, {"Forwarded": ""}):
+        for host in ("localhost", f"127.0.0.1:{port}", "[::1]"):
+            assert w.ask("/proj", Host=host, **extra)[0] == 403, (host, extra)
     for method in ("POST", "PUT", "DELETE"):
         assert w.ask("/proj", method=method, Content_Length="0")[0] == 405
     status, headers, body = w.ask("/proj", method="HEAD")
@@ -286,6 +301,17 @@ def work(w):
     w.gitd("result", "add", tip, "--name", "tests", "--status", "pass", "--repo", "proj")
     shown = w.page("/proj").text
     assert "tests passed" in shown and "tests failed" not in shown, "the last word counts"
+    # A result cannot claim a time that nothing comes after.
+    w.git("checkout", "-q", "--orphan", "forged")
+    w.git("rm", "-q", "-r", "-f", ".")
+    (w.src / tip / "tests").mkdir(parents=True)
+    (w.src / tip / "tests" / "x.json").write_text(json.dumps({"commit": tip, "name": "tests", "worker": "x", "status": "fail", "note": "", "time": 9_000_000_000_000_000_000}) + "\n")
+    w.commit("forged")
+    w.git("push", "-q", "origin", "forged:refs/heads/agent/other/_results")
+    w.git("checkout", "-q", "main")
+    w.git("branch", "-q", "-D", "forged")
+    assert "tests failed" not in w.page("/proj").text and "other: " not in w.page("/proj").text
+    assert "tests passed" in w.page("/proj").text
     assert "_results" not in shown and "_saved" not in shown
     # What the agent has not committed yet is one click from its branch.
     path = f"/proj/-/branch/{ref(worker['branch'])}"
@@ -315,11 +341,15 @@ def swarm(w):
 
 def readonly(w):
     """Following every link changes nothing and leads nowhere broken."""
+    # gitd itself notes in the repositories what it synced, so it rests meanwhile.
+    w.serve.terminate()
+    w.serve.wait(10)
     before, seen, queue = snapshot(w.root / "repos"), set(), ["/"]
     while queue:
         path = queue.pop()
-        if path in seen or len(seen) > 600:
+        if path in seen:
             continue
+        assert len(seen) < 5000
         seen.add(path)
         status, headers, body = w.ask(path)
         # What a README links to may not exist; what we link to must.
@@ -327,9 +357,102 @@ def readonly(w):
         if headers["content-type"].startswith("text/html"):
             queue += [urllib.parse.urldefrag(urllib.parse.urljoin(path, x))[0] for x in Page(body.decode()).links if x and not x.startswith(("http", "mailto"))]
     assert len(seen) > 60, len(seen)
-    assert snapshot(w.root / "repos") == before
+    after = snapshot(w.root / "repos")
+    assert after == before, sorted(x for x in before.keys() | after.keys() if before.get(x) != after.get(x))
     assert not (w.tmp / "pwned").exists()
+    w.serve = w.start("serve", w.binary, "serve")
+    until("gitd", lambda: w.open(w.port))
     return f"{len(seen)} pages"
+
+
+def forge(w, repo, branch, when="1700000000 +0000", message="odd\n", tree=None):
+    """A commit as only a hostile client would write it, on a branch of its own."""
+    tree = tree or w.git("rev-parse", "main^{tree}")
+    text = f"tree {tree}\nauthor X <x> {when}\ncommitter X <x> {when}\n\n{message}"
+    commit = w.git("--git-dir", repo, "hash-object", "-t", "commit", "-w", "--stdin", "--literally", inp=text.encode())
+    w.git("--git-dir", repo, "update-ref", f"refs/heads/{branch}", commit)
+    return commit
+
+
+def hostile(w):
+    """One push cannot hide the rest of a repository, or show something under the id of something else."""
+    w.gitd("init", "odd")
+    bare, url = w.root / "repos" / "odd.git", f"http://127.0.0.1:{w.port}/odd"
+    for tab in ("files", "log"):
+        assert "Nothing here yet" in w.page(f"/odd/-/{tab}/HEAD/").text
+    w.git("push", "-q", url, "main", f"{w.first}:refs/heads/{w.second}", f"{w.first}:refs/tags/{w.second}", f"{w.first}:refs/heads/-x", f"{w.third}:refs/heads/ahead")
+    assert "second " in w.page(f"/odd/-/commit/{w.second}").text, "a branch or tag called like a commit"
+    w.git("--git-dir", bare, "update-ref", f"refs/replace/{w.second}", w.first)
+    assert "second " in w.page(f"/odd/-/commit/{w.second}").text, "a replaced commit"
+    for when in ("-5 +9999", "99999999999999999999 +0000", "9223372036854775807 +0000", "x"):
+        bad = forge(w, bare, "bad", when)
+        for path in ("/odd", "/odd/-/branch/bad", "/odd/-/log/bad/", f"/odd/-/commit/{bad}"):
+            assert "odd" in w.page(path).text, (when, path)
+        assert "cannot be read" not in w.page("/").text
+    big = forge(w, bare, "big", "3786912000 +0000", "x" * 17_000_000)
+    repo = w.page("/odd")
+    assert "ahead" in repo.links[-1] or "/odd/-/branch/ahead" in repo.links, "a huge message hides the other branches"
+    assert "Nothing has been pushed" not in repo.text and len(repo.text) < 200_000
+    row = next(x for x in Rows(w.ask("/")[2].decode()).rows if "odd" in x)
+    assert "empty" not in row and "branches" in row, row
+    assert "left out" in w.page(f"/odd/-/commit/{forge(w, bare, 'body', message='s' + chr(10) * 2 + 'b' * 300_000)}").text
+    assert "xxx" in w.page("/odd/-/log/big/").text and big[:9] in w.page(f"/odd/-/commit/{big}").text
+    # The default branch is gone: nobody knows what is finished.
+    w.git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/later")
+    repo = w.page("/odd")
+    assert "Finished" not in repo.text and "/odd/-/branch/ahead" in repo.links and "not pushed" not in repo.text
+    w.git("--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/main")
+    assert "gitd land" not in w.page("/odd/-/branch/-x").text
+    shutil.rmtree(bare)
+
+
+def readme(w):
+    """What looks harmless must be, and a small file must not become a large page."""
+    w.git("checkout", "-q", "-b", "readme", "main")
+    w.git("rm", "-q", "-r", "docs")
+    (w.src / "README.md").write_text("[a]: /x \"" + "y" * 40_000 + "\"\n\n" + "[a] " * 10_000)
+    (w.src / "marks.md").write_text("# T\n\na\u202eb\n\n```\nc\u2066d\n```\n")
+    (w.src / "marks.py").write_bytes("# harmless\rprint('ran')\nzero\u200bwidth \u2028 👩\u200d💻\n".encode())
+    (w.src / "run").write_text("#!/bin/sh\n")
+    (w.src / "run").chmod(0o755)
+    tip = w.commit("marks")
+    w.git("push", "-q", "origin", "readme")
+    w.git("checkout", "-q", "main")
+    assert len(w.ask("/proj/-/files/readme/")[2]) < 100_000 and len(w.ask("/proj/-/files/readme/README.md")[2]) < 400_000
+    marks = w.page("/proj/-/files/readme/marks.md").text
+    assert "a[U+202E]b" in marks and "c[U+2066]d" in marks and "\u202e" not in marks
+    code = w.page("/proj/-/files/readme/marks.py").text
+    assert "harmless␍print" in code and "zero[U+200B]width [U+2028] 👩\u200d💻" in code, code[-300:]
+    change = w.page(f"/proj/-/commit/{tip}").text
+    assert "harmless␍print" in change and "new, executable" in change
+
+
+def talk(sent):
+    """What it answers to these bytes, up to the end of the first part."""
+    with socket.create_connection(("127.0.0.1", WEB[0]), timeout=3) as s:
+        try:
+            s.sendall(sent)
+            return s.recv(100_000)
+        except (ConnectionError, TimeoutError):
+            return b""
+
+
+WEB = []
+
+
+class Rows(html.parser.HTMLParser):
+    """The text of each table row."""
+    def __init__(self, text):
+        super().__init__()
+        self.rows = [""]
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.rows.append("")
+
+    def handle_data(self, data):
+        self.rows[-1] += data
 
 
 def garbage(w):
@@ -351,13 +474,8 @@ def garbage(w):
             Page(body.decode())
         counts[status] = counts.get(status, 0) + 1
     for junk in (b"\0\0\0", b"GET / HTTP/9.9\r\n\r\n", b"GET http://evil/ HTTP/1.1\r\nHost: evil\r\n\r\n", b"GET / HTTP/1.1\r\n\r\n", b"GET / HTTP/1.1\r\nHost: localhost\r\nHost: evil\r\n\r\n", b"x" * 100_000):
-        with socket.create_connection(("127.0.0.1", w.at), timeout=10) as s:
-            try:
-                s.sendall(junk)
-                s.shutdown(socket.SHUT_WR)
-                assert b"HTTP/1.1 200" not in s.recv(100_000), junk[:40]
-            except ConnectionError:
-                pass
+        assert b"HTTP/1.1 200" not in talk(junk), junk[:40]
+    assert b"HTTP/1.1 200" in talk(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"), "the same way, but in order"
     assert w.server.poll() is None
     return str(counts)
 
@@ -380,6 +498,8 @@ def huge(w):
     w.git("checkout", "-q", "-b", "huge", "main")
     (w.src / "huge.txt").write_text("".join(f"line {i} <b>\n" for i in range(400_000)))
     (w.src / "wide.txt").write_text("x" * 1_900_000)
+    (w.src / "a-lines.txt").write_text("a\n" * 900_000)
+    (w.src / "b-lines.txt").write_text("\n" * 1_200_000)
     for i in range(300):
         (w.src / f"many{i}").write_text("line\n" * 200)
     w.commit("huge")
@@ -387,7 +507,7 @@ def huge(w):
     w.git("checkout", "-q", "main")
     began = time.time()
     branch = w.page("/proj/-/branch/huge")
-    assert "it stops here" in branch.text
+    assert "it stops here" in branch.text and len(branch.text) < 3_000_000, len(branch.text)
     assert b"data-live" not in w.ask("/proj/-/branch/huge")[2] and b"data-live" in w.ask("/proj")[2]
     assert "Too large" in w.page("/proj/-/files/huge/huge.txt").text
     assert "(1900000 bytes)" in w.page("/proj/-/files/huge/wide.txt").text
@@ -497,13 +617,14 @@ def stops(w):
     assert r.returncode == 1 and "gitd serve" in r.stderr
 
 
-CASES = [pages, commits, files, raw, who, work, swarm, readonly, garbage, many, huge, broken, browser, stops]
+CASES = [pages, commits, files, raw, who, work, swarm, hostile, readme, readonly, garbage, many, huge, broken, browser, stops]
 
 
 def main():
     web, gitd, *only = sys.argv[1:]
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="gitd-web-"))
     w = World(pathlib.Path(web).resolve(), pathlib.Path(gitd).resolve(), tmp)
+    WEB.append(w.at)
     try:
         for case in CASES:
             if only and case.__name__ not in only:
