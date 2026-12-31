@@ -16,7 +16,7 @@ pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Proces
     let landed: Vec<web.git.Branch> = []
     let first: Option<web.git.Branch> = .None
     for b in all {
-        if web.git.is_results(b.name) { continue }
+        if web.git.is_internal(b.name) { continue }
         let own = web.git.Branch { ..b.clone() }
         if b.name == main { first = .Some(move own) }
         else if b.name.starts_with("conflict/") { conflicts.push(move own) }
@@ -48,7 +48,7 @@ pub fn page(g: web.gitd.Gitd, name: str) -> web.page.Page needs { std.sys.Proces
 
     web.home.worker_rows(mut h, workers, false)
     let swarms = [web.gitd.Swarm { ..s.clone() } for s in g.swarms() if s.repo == name]
-    web.home.swarm_rows(mut h, swarms)
+    web.home.swarm_rows(mut h, swarms, workers)
 
     if !conflicts.is_empty() {
         web.page.heading(mut h, "To merge", conflicts.len())
@@ -135,6 +135,11 @@ pub fn one(g: web.gitd.Gitd, name: str, branch: str) -> web.page.Page needs { st
         if w.repo != name || w.branch != branch { continue }
         if !w.task.is_empty() { h.el("p", "", w.task) }
         if !w.note.is_empty() { h.el("p", "note", w.note) }
+    }
+    if repo.unfinished(branch, id)? is .Some(saved) {
+        h.raw("<p>")
+        h.link(web.url.commit(name, saved), "Unfinished work")
+        h.raw(" of its agent is saved too.</p>")
     }
     if ahead == 0 { return web.page.Page { title: "$branch · $name", repo: name.clone(), ref: branch.clone(), tab: "branches", live: true, body: h } }
 

@@ -7,7 +7,7 @@ fn look(repo: web.git.Repo) -> Row needs { std.sys.Process } fails { web.Error }
     let main = repo.main()?
     let row = Row { name: repo.name.clone(), main: .None, branches: 0, conflicts: 0 }
     for b in repo.branches("")? {
-        if web.git.is_results(b.name) { continue }
+        if web.git.is_internal(b.name) { continue }
         row.branches += 1
         if b.name.starts_with("conflict/") { row.conflicts += 1 }
         if b.name == main { row.main = .Some(web.git.Branch { ..b.clone() }) }
@@ -50,7 +50,7 @@ pub fn page(g: web.gitd.Gitd) -> web.page.Page needs { std.sys.Process, std.sys.
     }
     h.raw("</table></div>")
     worker_rows(mut h, workers, true)
-    swarm_rows(mut h, g.swarms())
+    swarm_rows(mut h, g.swarms(), workers)
     if sync is .Some(s) { keepers(mut h, s) }
     web.page.Page { title: "gitd", live: true, body: h }
 }
@@ -76,7 +76,7 @@ pub fn worker_rows(mut h: web.html.Html, workers: Vec<web.gitd.Worker>, with_rep
     web.page.heading(mut h, "Agents", workers.len())
     h.raw("<div class=\"panel\"><table class=\"list\">")
     for w in workers {
-        h.raw("<tr><td>")
+        h.raw("<tr><td class=\"state\">")
         web.page.state(mut h, w.state)
         h.raw("</td><td class=\"name\">")
         h.link(web.url.branch(w.repo, w.branch), if w.task.is_empty() { w.id } else { w.task })
@@ -98,7 +98,8 @@ pub fn worker_rows(mut h: web.html.Html, workers: Vec<web.gitd.Worker>, with_rep
 
 const SHOWN_TASKS: u64 = 200
 
-pub fn swarm_rows(mut h: web.html.Html, swarms: Vec<web.gitd.Swarm>) {
+/// `workers` are listed on their own, so a task that one of them has is only counted here.
+pub fn swarm_rows(mut h: web.html.Html, swarms: Vec<web.gitd.Swarm>, workers: Vec<web.gitd.Worker>) {
     for s in swarms {
         let listed = [web.gitd.Task { ..t.clone() } for t in s.tasks if t.listed || t.state == "running"]
         web.page.heading(mut h, "Swarm ${s.name}", 0)
@@ -122,12 +123,12 @@ pub fn swarm_rows(mut h: web.html.Html, swarms: Vec<web.gitd.Swarm>) {
         let shown: u64 = 0
         for want in ["running", "closing", "failed", "interrupted", "queued", "done"] {
             for t in listed {
-                if t.state != want { continue }
+                if t.state != want || (want == "running" && workers.any({ w => w.repo == s.repo && w.branch == t.branch })) { continue }
                 shown += 1
                 if shown > SHOWN_TASKS { break }
-                h.raw("<tr><td>")
+                h.raw("<tr><td class=\"state\">")
                 web.page.state(mut h, t.state)
-                h.raw("</td><td class=\"r dim\">${t.task}</td><td class=\"name\">")
+                h.raw("</td><td class=\"state r dim\">${t.task}</td><td class=\"name\">")
                 if t.branch.is_empty() { h.text(t.title) } else { h.link(web.url.branch(s.repo, t.branch), t.title) }
                 if !t.error.is_empty() && t.state != "done" { h.el("div", "bad", t.error) }
                 h.raw("</td><td class=\"dim nw\">${if t.attempt > 1 { "attempt ${t.attempt}" } else { "" }}</td></tr>")

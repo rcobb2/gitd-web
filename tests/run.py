@@ -286,7 +286,14 @@ def work(w):
     w.gitd("result", "add", tip, "--name", "tests", "--status", "pass", "--repo", "proj")
     shown = w.page("/proj").text
     assert "tests passed" in shown and "tests failed" not in shown, "the last word counts"
-    assert "_results" not in shown
+    assert "_results" not in shown and "_saved" not in shown
+    # What the agent has not committed yet is one click from its branch.
+    path = f"/proj/-/branch/{ref(worker['branch'])}"
+    assert "Unfinished work" not in w.page(path).text
+    w.run("sh", "-c", "echo draft-line > draft.txt", cwd=checkout)
+    w.gitd("worker", "save", cwd=checkout)
+    page = w.page(path)
+    assert "Unfinished work" in page.text and [x for x in page.links if "/commit/" in x and "+draft-line" in w.page(x).text], page.links
     status, headers, _ = w.ask("/proj")
     assert w.ask("/proj", If_None_Match=headers["etag"])[0] == 304
     w.git("push", "-q", "origin", "main:refs/heads/another")

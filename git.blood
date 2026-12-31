@@ -246,3 +246,19 @@ pub fn Repo.results(r: Repo, branches: Vec<Branch>) -> Vec<Result> needs { std.s
 }
 
 pub fn is_results(branch: str) -> bool { branch.starts_with("agent/") && branch.ends_with("/_results") }
+
+/// Branches in which gitd keeps check results and unfinished work, not anybody's to read as a branch.
+pub fn is_internal(branch: str) -> bool { is_results(branch) || branch.starts_with("agent/") && branch.ends_with("/_saved") }
+
+/// The snapshot of the worker of this branch, when it holds more than the branch.
+pub fn Repo.unfinished(r: Repo, branch: str, id: str) -> Option<str> needs { std.sys.Process } fails { web.Error } {
+    let parts = branch.split("/")
+    if parts.len() != 4 || parts[0] != "agent" { return .None }
+    let got = r.git(["rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/agent/${parts[1]}/${parts[2]}/_saved^{commit}"], 200)?
+    if got.code != 0 { return .None }
+    let saved = got.text().trim()
+    // One from before the last push is behind the branch, not ahead of it.
+    if r.git(["merge-base", "--is-ancestor", id.clone(), saved.clone()], 100)?.code != 0 { return .None }
+    // 1: they differ.
+    if r.git(["diff-tree", "--quiet", id.clone(), saved.clone()], 100)?.code == 1 { .Some(saved) } else { .None }
+}
